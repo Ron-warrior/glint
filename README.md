@@ -21,11 +21,18 @@ Muse Glimmer 1.5 is a dense 29.6B model. Meta's quantization-aware-trained INT4 
    region (~260 MB). A planner pins as many layers as the RAM budget allows (spread evenly)
    plus the LM head; the rest are streamed from UFS with parallel O_DIRECT reads into a
    ring of buffers, staying ahead of compute and pre-loading the next pass while idle.
-4. **Lossless speculative decoding.** Streaming makes a pass cost the same for 1 token or
-   ~10, so each pass verifies up to 8 drafted tokens (n-gram lookup over the context, which
-   hits hard on reasoning→answer copying and code). A draft is kept only if the model,
-   sampling normally, produces exactly it — the output distribution is unchanged.
-5. **Prefix reuse.** Multi-turn chats only process new tokens.
+4. **Meta's DFlash-2 drafter, lossless.** Streaming makes a pass cost about the same for 1
+   token or 16, so every pass verifies a 15-token block proposed in one shot by Meta's
+   official 5-layer DFlash-2 drafter (exact QAT INT4, conditioned on the target's own hidden
+   states from layers 1/13/25/37/49, with its dynamic conv and pairwise candidate selector).
+   Rejection sampling against the drafter's selector distribution keeps the output
+   distribution exactly the target's. Falls back to n-gram lookup if the drafter is absent.
+5. **Tuned for the Snapdragon 8s Gen 3.** Compute threads pinned to the big cores
+   (X4 + 4x A720), flash readers on the A520s, 8-deep 2 MiB reads for UFS 4.0, and i8mm
+   SMMLA kernels (1.6x SDOT on 16-token verify passes).
+6. **Cache reuse.** Multi-turn chats only process new tokens (the app sends reasoning back
+   so the previous reply's exact tokens are reused), and each chat's cache is parked on
+   disk when you switch chats (the 8 most recent are kept).
 
 ## Layout
 
@@ -42,7 +49,7 @@ Muse Glimmer 1.5 is a dense 29.6B model. Meta's quantization-aware-trained INT4 
 ```
 glint convert Muse-Glimmer-1.5-30B-INT4/ glimmer-1.5-30b.glint   # on a PC (or let the app install)
 glint chat glimmer-1.5-30b.glint --effort high
-glint serve glimmer-1.5-30b.glint --port 8377
+glint serve glimmer-1.5-30b.glint --port 8377      # drafter auto-loads from ./assistant/
 ```
 
 On the phone: install the APK, tap **Download Muse Glimmer 1.5** (Wi-Fi, ~15 GB free). The
@@ -53,7 +60,13 @@ ADB alternative: `adb push glimmer-1.5-30b.glint tokenizer.json /sdcard/Android/
 Build: GitHub Actions (`.github/workflows/build.yml`) produces the APK and the static
 arm64 engine. Locally: `cargo build --release --target aarch64-unknown-linux-musl`.
 
+## App
+
+Saved chats (drawer), long-press a message to edit/copy (or regenerate a reply), thinking
+off/low/medium/high/xhigh, keep-screen-on (default on), and a Speed panel on Home showing
+tokens per pass and how much time goes to storage vs drafting.
+
 ## Not yet
 
-Image/video input (vision encoder), Meta's DFlash-2 drafter (glint's `Drafter` slot is
-n-gram today), i8mm (SMMLA) kernels for prefill, persisted prompt cache.
+Image/video input (vision encoder). Thinking "off" is not an official Glimmer mode: it
+pre-fills the answer header, so hard questions get noticeably weaker answers.

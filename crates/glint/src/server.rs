@@ -53,6 +53,9 @@ pub fn serve(o: Opts) {
                         "layers_in_ram": p.pinned_count(), "layers_total": p.pinned.len(),
                         "streamed_gb_per_pass": p.streamed_bytes_per_pass() as f64 / 1e9,
                         "budget_gb": p.budget as f64 / 1e9, "summary": p.describe(),
+                        "drafter": e.drafter.is_some(),
+                        "drafter_gb": e.drafter.as_ref().map(|d| d.resident_bytes() as f64 / 1e9).unwrap_or(0.0),
+                        "cpu": glint_core::cpu::describe(), "threads": st.opts.threads,
                     });
                     drop(s);
                     *st.engine.lock().unwrap() = Some(e);
@@ -113,6 +116,15 @@ fn handle(mut c: TcpStream, st: &State) -> std::io::Result<()> {
             respond(&mut c, 200, &s)
         }
         ("GET", "/v1/models") => respond(&mut c, 200, &json!({"object":"list","data":[{"id":"glimmer_1_5","object":"model","owned_by":"meta"}]})),
+        ("POST", "/v1/forget") => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            if let (Some(id), Ok(mut g)) = (v["session"].as_str(), st.engine.lock()) {
+                if let Some(e) = g.as_mut() {
+                    e.forget_session(id);
+                }
+            }
+            respond(&mut c, 200, &json!({"ok": true}))
+        }
         ("POST", "/v1/cancel") => {
             st.cancel.store(true, Ordering::Relaxed);
             respond(&mut c, 200, &json!({"ok": true}))
@@ -138,6 +150,7 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
                         Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
                         _ => String::new(),
                     },
+                    reasoning: m["reasoning_content"].as_str().or(m["reasoning"].as_str()).unwrap_or("").to_string(),
                 })
                 .collect()
         })
@@ -157,6 +170,9 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
         return respond(&mut c, 503, &json!({"error": "model still loading"}));
     };
     st.cancel.store(false, Ordering::Relaxed);
+    if let Some(sess) = req["glint_session"].as_str().or(req["user"].as_str()) {
+        engine.switch_session(sess);
+    }
     let id = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
     if stream {
         write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
@@ -201,8 +217,11 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
     let usage = json!({
         "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.gen_tokens,
         "glint": {"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
-                   "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted}
+                   "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted,
+                   "per_pass": stats.per_pass(), "gen_s": stats.gen_secs, "fwd_s": stats.fwd_secs,
+                   "io_wait_s": stats.io_wait_secs, "draft_s": stats.draft_secs}
     });
+    st.status.lock().unwrap()["last"] = usage["glint"].clone();
     if stream {
         send(&mut c, json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": usage}));
         write!(c, "data: [DONE]\n\n")?;
