@@ -22,13 +22,23 @@ object GlintClient {
         val layersTotal: Int = 0,
         val streamedGb: Double = 0.0,
         val budgetGb: Double = 0.0,
+        val drafter: Boolean = false,
+        val cpu: String = "",
+        val threads: Int = 0,
+        // last reply's performance
+        val lastTokS: Double = 0.0,
+        val lastPerPass: Double = 0.0,
+        val lastPassSecs: Double = 0.0,
+        val lastIoShare: Double = 0.0,
+        val lastDraftShare: Double = 0.0,
+        val hasLast: Boolean = false,
     )
 
     sealed interface Chunk {
         data class Prefill(val done: Int, val total: Int) : Chunk
         data class Reasoning(val text: String, val tokS: Double) : Chunk
         data class Content(val text: String, val tokS: Double) : Chunk
-        data class Done(val tokens: Int, val tokS: Double, val accepted: Int, val drafted: Int) : Chunk
+        data class Done(val tokens: Int, val tokS: Double, val accepted: Int, val drafted: Int, val perPass: Double) : Chunk
         data class Failed(val error: String) : Chunk
     }
 
@@ -38,7 +48,19 @@ object GlintClient {
             c.connectTimeout = 800; c.readTimeout = 2000
             val j = JSONObject(c.inputStream.bufferedReader().readText())
             val plan = j.optJSONObject("plan")
+            val last = j.optJSONObject("last")
+            val passes = last?.optInt("passes") ?: 0
+            val gen = last?.optDouble("gen_s") ?: 0.0
             Status(
+                drafter = plan?.optBoolean("drafter") ?: false,
+                cpu = plan?.optString("cpu") ?: "",
+                threads = plan?.optInt("threads") ?: 0,
+                hasLast = last != null && passes > 0,
+                lastTokS = last?.optDouble("tok_s") ?: 0.0,
+                lastPerPass = last?.optDouble("per_pass") ?: 0.0,
+                lastPassSecs = if (passes > 0) gen / passes else 0.0,
+                lastIoShare = if (gen > 0) (last?.optDouble("io_wait_s") ?: 0.0) / gen else 0.0,
+                lastDraftShare = if (gen > 0) (last?.optDouble("draft_s") ?: 0.0) / gen else 0.0,
                 state = j.optString("state", "offline"),
                 message = j.optString("message", ""),
                 layersInRam = plan?.optInt("layers_in_ram") ?: 0,
@@ -59,7 +81,16 @@ object GlintClient {
         }
     }
 
-    fun chat(messages: List<Pair<String, String>>, effort: String): Flow<Chunk> = callbackFlow {
+    suspend fun forget(session: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val c = URL("$BASE/v1/forget").openConnection() as HttpURLConnection
+            c.requestMethod = "POST"; c.doOutput = true
+            c.outputStream.use { it.write(JSONObject().put("session", session).toString().toByteArray()) }
+            c.inputStream.close()
+        }
+    }
+
+    fun chat(messages: List<Triple<String, String, String>>, effort: String, session: String): Flow<Chunk> = callbackFlow {
         val conn = URL("$BASE/v1/chat/completions").openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
@@ -70,8 +101,14 @@ object GlintClient {
                 .put("model", "glimmer_1_5")
                 .put("stream", true)
                 .put("reasoning_effort", effort)
+                .put("glint_session", session)
                 .put("messages", JSONArray().apply {
-                    messages.forEach { (r, c) -> put(JSONObject().put("role", r).put("content", c)) }
+                    messages.forEach { (r, c, th) ->
+                        val m = JSONObject().put("role", r).put("content", c)
+                        // sending the reasoning back lets the engine reuse its cache for this turn
+                        if (r == "assistant" && th.isNotEmpty()) m.put("reasoning_content", th)
+                        put(m)
+                    }
                 })
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             if (conn.responseCode != 200) {
@@ -99,7 +136,7 @@ object GlintClient {
                             val g = u.optJSONObject("glint")
                             trySend(Chunk.Done(
                                 u.optInt("completion_tokens"), g?.optDouble("tok_s") ?: 0.0,
-                                g?.optInt("accepted") ?: 0, g?.optInt("drafted") ?: 0))
+                                g?.optInt("accepted") ?: 0, g?.optInt("drafted") ?: 0, g?.optDouble("per_pass") ?: 0.0))
                         }
                     }
                 }

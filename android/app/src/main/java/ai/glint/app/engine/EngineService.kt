@@ -38,10 +38,11 @@ class EngineService : Service() {
             bin.absolutePath, "serve", model.absolutePath,
             "--tokenizer", Paths.tokenizer(this).absolutePath,
             "--port", PORT.toString(),
-            "--threads", Prefs.threads(this).toString(),
             "--ctx", Prefs.context(this).toString(),
             "--draft", Prefs.draft(this).toString(),
+            "--sessions", File(filesDir, "sessions").absolutePath,
         )
+        if (Prefs.threads(this) > 0) cmd += listOf("--threads", Prefs.threads(this).toString())
         if (budget > 0f) cmd += listOf("--budget-gb", budget.toString())
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         pb.redirectOutput(File(filesDir, "engine.log"))
@@ -92,15 +93,22 @@ object Paths {
     fun model(ctx: Context) = File(dir(ctx), "glimmer-1.5-30b.glint")
     fun tokenizer(ctx: Context) = File(dir(ctx), "tokenizer.json")
     fun meta(ctx: Context) = File(dir(ctx), "meta").also { it.mkdirs() }
+    /** DFlash-2 drafter lives next to the model; the engine picks it up automatically. */
+    fun drafter(ctx: Context) = File(dir(ctx), "assistant").also { it.mkdirs() }
+    fun drafterReady(ctx: Context) = File(drafter(ctx), "model.safetensors").let { it.exists() && it.length() == DRAFTER_BYTES } &&
+        File(drafter(ctx), "config.json").exists()
+    const val DRAFTER_BYTES = 1750416504L
 }
 
 object Prefs {
     private fun p(ctx: Context) = ctx.getSharedPreferences("glint", Context.MODE_PRIVATE)
     fun budgetGb(ctx: Context) = p(ctx).getFloat("budget_gb", 0f) // 0 = auto
-    fun threads(ctx: Context) = p(ctx).getInt("threads", 7)       // 1x X4 + 4x A720 + 2x A520
+    fun threads(ctx: Context) = p(ctx).getInt("threads", 0)       // 0 = engine picks the big cores (1x X4 + 4x A720)
     fun context(ctx: Context) = p(ctx).getInt("ctx", 32768)
-    fun draft(ctx: Context) = p(ctx).getInt("draft", 8)
+    fun draft(ctx: Context) = p(ctx).getInt("draft", 15)
     fun effort(ctx: Context) = p(ctx).getString("effort", "high") ?: "high"
     fun setEffort(ctx: Context, e: String) = p(ctx).edit().putString("effort", e).apply()
     fun setBudget(ctx: Context, gb: Float) = p(ctx).edit().putFloat("budget_gb", gb).apply()
+    fun keepScreenOn(ctx: Context) = p(ctx).getBoolean("keep_screen_on", true)
+    fun setKeepScreenOn(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("keep_screen_on", v).apply()
 }

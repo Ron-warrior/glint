@@ -25,9 +25,35 @@ class ModelInstaller(private val ctx: Context) {
     val progress: StateFlow<Progress> = _p
 
     private val repo = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/resolve/main"
+    private val drafterRepo = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/resolve/main"
+
+    /** Meta's DFlash-2 drafter (1.75 GB): proposes 15 tokens per pass for the big model to verify. */
+    private fun installDrafter() {
+        if (Paths.drafterReady(ctx)) return
+        val dir = Paths.drafter(ctx)
+        download("$drafterRepo/config.json", File(dir, "config.json"))
+        val f = File(dir, "model.safetensors")
+        val total = Paths.DRAFTER_BYTES
+        var pos = if (f.exists()) f.length() else 0L
+        RandomAccessFile(f, "rw").use { raf ->
+            while (pos < total) {
+                val end = minOf(total, pos + (64L shl 20))
+                val n = rangeStream("$drafterRepo/model.safetensors", pos, end) { buf, n, off ->
+                    raf.seek(off); raf.write(buf, 0, n)
+                    _p.value = Progress("Downloading the speed drafter", off + n, total)
+                }
+                pos += n
+            }
+        }
+    }
 
     suspend fun install() = withContext(Dispatchers.IO) {
         try {
+            if (Paths.model(ctx).exists()) {
+                installDrafter()
+                _p.value = Progress("ready")
+                return@withContext
+            }
             val meta = Paths.meta(ctx)
             _p.value = Progress("Fetching model card")
             for (f in listOf("config.json", "model.safetensors.index.json")) download("$repo/$f", File(meta, f))
@@ -76,6 +102,7 @@ class ModelInstaller(private val ctx: Context) {
                 }
             }
             partial.renameTo(out)
+            installDrafter()
             _p.value = Progress("ready", total, total)
         } catch (e: Exception) {
             _p.value = _p.value.copy(error = e.message ?: e.toString())
