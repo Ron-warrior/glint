@@ -14,6 +14,7 @@ use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -91,7 +92,7 @@ pub fn auto_budget(reserve: u64) -> u64 {
     mem_available().unwrap_or(6 << 30).saturating_sub(reserve)
 }
 
-struct Slot {
+pub struct Slot {
     buf: AlignedBuf,
     layer: usize,
 }
@@ -104,7 +105,7 @@ struct RingState {
     io_bytes: u64,
 }
 
-struct Ring {
+pub struct Ring {
     st: Mutex<RingState>,
     cv: Condvar,
 }
@@ -118,6 +119,8 @@ pub struct Store {
     ring: Option<Arc<Ring>>,
     prefetcher: Option<std::thread::JoinHandle<()>>,
     pub final_norm: Vec<f32>,
+    /// nanoseconds compute spent blocked waiting for streamed layers
+    pub wait_ns: AtomicU64,
 }
 
 pub enum LayerRef<'a> {
@@ -158,7 +161,7 @@ fn open_direct(path: &Path) -> File {
 /// Read a region into buf using `par` parallel chunked preads.
 #[allow(non_snake_case)]
 fn read_region(path_fd: i32, fallback_fd: i32, r: &Region, buf: &mut AlignedBuf, par: usize) -> std::io::Result<()> {
-    let chunk_mb: usize = std::env::var("GLINT_CHUNK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let chunk_mb: usize = std::env::var("GLINT_CHUNK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     let par: usize = std::env::var("GLINT_IO_PAR").ok().and_then(|v| v.parse().ok()).unwrap_or(par).max(1);
     let CHUNK: usize = chunk_mb << 20;
     let len = r.len as usize;
@@ -174,6 +177,7 @@ fn read_region(path_fd: i32, fallback_fd: i32, r: &Region, buf: &mut AlignedBuf,
             .into_iter()
             .map(|lane| {
                 s.spawn(move || -> std::io::Result<()> {
+                    crate::cpu::pin_current_to_little();
                     for (off, c) in lane {
                         let o = r.off + off as u64;
                         if pread_exact(path_fd, c, o).is_ok() {
@@ -258,6 +262,7 @@ impl Store {
             let regions: Vec<Region> = streamed.iter().map(|&i| header.layers[i].clone()).collect();
             let p = path.to_path_buf();
             let h = std::thread::spawn(move || {
+                crate::cpu::pin_current_to_little();
                 let d = open_direct(&p);
                 let f = File::open(&p).unwrap();
                 let mut idx = 0usize;
@@ -276,7 +281,7 @@ impl Store {
                     };
                     let li = streamed[idx];
                     let t = Instant::now();
-                    read_region(d.as_raw_fd(), f.as_raw_fd(), &regions[idx], &mut slot.buf, 4).expect("stream read");
+                    read_region(d.as_raw_fd(), f.as_raw_fd(), &regions[idx], &mut slot.buf, 8).expect("stream read");
                     slot.layer = li;
                     let mut st = r2.st.lock().unwrap();
                     st.io_secs += t.elapsed().as_secs_f64();
@@ -291,7 +296,7 @@ impl Store {
         } else {
             (None, None)
         };
-        Ok(Store { header, plan, map, pinned, lm_head_buf, ring: ring_arc, prefetcher, final_norm })
+        Ok(Store { header, plan, map, pinned, lm_head_buf, ring: ring_arc, prefetcher, final_norm, wait_ns: AtomicU64::new(0) })
     }
 
     /// Acquire layer `i`. Must be called in cyclic order 0..L for streamed layers.
@@ -301,6 +306,7 @@ impl Store {
         } else {
             let ring = self.ring.as_ref().unwrap();
             let mut st = ring.st.lock().unwrap();
+            let t0 = Instant::now();
             let slot = loop {
                 if let Some(front) = st.ready.front() {
                     assert_eq!(front.layer, i, "streamed layers must be consumed in order");
@@ -309,6 +315,7 @@ impl Store {
                 st = ring.cv.wait(st).unwrap();
             };
             drop(st);
+            self.wait_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             LayerRef::Streamed(Some(slot), ring)
         };
         let base = r.base();

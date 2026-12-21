@@ -5,21 +5,25 @@
 
 use crate::tokenizer::Tokenizer;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Message {
     pub role: String, // system | user | assistant
     pub content: String,
+    /// an earlier assistant turn's reasoning, if the client sends it back
+    pub reasoning: String,
 }
 
 pub struct ChatOptions {
     pub reasoning_effort: String, // low | medium | high | xhigh
     pub current_date: Option<String>,
     pub cutoff_date: String,
+    /// false: skip the reasoning channel and answer directly ("thinking off")
+    pub think: bool,
 }
 
 impl Default for ChatOptions {
     fn default() -> Self {
-        ChatOptions { reasoning_effort: "high".into(), current_date: None, cutoff_date: "2026-02-28".into() }
+        ChatOptions { reasoning_effort: "high".into(), current_date: None, cutoff_date: "2026-02-28".into(), think: true }
     }
 }
 
@@ -53,11 +57,16 @@ pub fn effort_value(e: &str) -> u32 {
     }
 }
 
-/// Render the prompt text ending with the generation prompt `<|start|>assistant`.
+/// Render the prompt text ending with the generation prompt `<​|start|>assistant`.
 pub fn render(sp: &Specials, msgs: &[Message], opt: &ChatOptions) -> String {
-    let mut out = String::new();
-    out.push_str(&sp.bos);
-    let mut rest = msgs;
+    render_parts(sp, msgs, opt).into_iter().map(|p| p.1).collect()
+}
+
+/// The prompt as pieces, each starting at a special token so they can be
+/// tokenized separately: (index into `msgs` for message pieces, text).
+pub fn render_parts(sp: &Specials, msgs: &[Message], opt: &ChatOptions) -> Vec<(Option<usize>, String)> {
+    let mut out = Vec::new();
+    let mut rest_from = 0;
     let mut instructions: Option<String> = None;
     if let Some(m) = msgs.first() {
         if m.role == "system" || m.role == "developer" {
@@ -68,7 +77,7 @@ pub fn render(sp: &Specials, msgs: &[Message], opt: &ChatOptions) -> String {
                     .replace("reasoning effort", "reasoning strength")
                     .replace("REASONING EFFORT", "REASONING STRENGTH"),
             );
-            rest = &msgs[1..];
+            rest_from = 1;
         }
     }
     let mut parts = vec![
@@ -88,23 +97,31 @@ pub fn render(sp: &Specials, msgs: &[Message], opt: &ChatOptions) -> String {
         parts.push(format!("Reasoning strength: {}.", effort_value(&opt.reasoning_effort)));
     }
     parts.push(RECIPIENTS.to_string());
-    out.push_str(&format!("{}system{}{}{}", sp.start, sp.message, parts.join("\n\n"), sp.eot));
-    for (i, m) in rest.iter().enumerate() {
-        match m.role.as_str() {
-            "system" | "developer" => {
-                out.push_str(&format!("{}{}{}{}{}", sp.start, m.role, sp.message, esc(&m.content), sp.eot));
-            }
-            "user" => {
-                out.push_str(&format!("{}user{}{}{}", sp.start, sp.message, esc(&m.content), sp.eot));
-            }
+    out.push((None, format!("{}{}system{}{}{}", sp.bos, sp.start, sp.message, parts.join("\n\n"), sp.eot)));
+    for (i, m) in msgs.iter().enumerate().skip(rest_from) {
+        let text = match m.role.as_str() {
+            "system" | "developer" => format!("{}{}{}{}{}", sp.start, m.role, sp.message, esc(&m.content), sp.eot),
+            "user" => format!("{}user{}{}{}", sp.start, sp.message, esc(&m.content), sp.eot),
             "assistant" => {
-                let _ = i;
-                out.push_str(&format!("{}assistant to=user{}{}{}", sp.start, sp.message, esc(&m.content), sp.eot));
+                let mut t = String::new();
+                if !m.reasoning.is_empty() {
+                    t.push_str(&format!("{}assistant to=self{}{}{}", sp.start, sp.message, esc(&m.reasoning), sp.eom));
+                }
+                if !m.content.is_empty() || m.reasoning.is_empty() {
+                    t.push_str(&format!("{}assistant to=user{}{}{}", sp.start, sp.message, esc(&m.content), sp.eot));
+                }
+                t
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        out.push((Some(i), text));
     }
-    out.push_str(&format!("{}assistant", sp.start));
+    let mut gp = format!("{}assistant", sp.start);
+    if !opt.think {
+        // answer directly in the user channel, skipping the reasoning message
+        gp.push_str(&format!(" to=user{}", sp.message));
+    }
+    out.push((None, gp));
     out
 }
 
@@ -139,6 +156,12 @@ impl OutputParser {
             eot_tok: sp.eot.clone(),
             eom_tok: sp.eom.clone(),
         }
+    }
+    /// Start already inside a channel (the prompt pre-filled its header).
+    pub fn start_in(&mut self, channel: &str) {
+        self.in_header = false;
+        self.header.clear();
+        self.channel = channel.to_string();
     }
     pub fn feed(&mut self, text: &str, special: bool) -> Vec<Event> {
         let mut ev = Vec::new();

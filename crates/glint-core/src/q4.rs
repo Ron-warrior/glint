@@ -56,11 +56,16 @@ pub struct QAct {
     pub xq: Vec<i8>,
     pub xs: Vec<f32>,
     pub gsum: Vec<i32>, // t * k/256
+    /// token-pair layout for SMMLA (i8mm): for pair p, block b of 32 columns:
+    /// [zip1(e0,e1) | zip2(e0,e1) | zip1(o0,o1) | zip2(o0,o1)] (64 bytes)
+    pub xq2: Vec<i8>,
+    /// per token pair and group: [gsum t0, gsum t1, gsum t0, gsum t1] as f32
+    pub gsum2: Vec<f32>,
 }
 
 impl QAct {
     pub fn new() -> QAct {
-        QAct { t: 0, k: 0, xq: Vec::new(), xs: Vec::new(), gsum: Vec::new() }
+        QAct { t: 0, k: 0, xq: Vec::new(), xs: Vec::new(), gsum: Vec::new(), xq2: Vec::new(), gsum2: Vec::new() }
     }
     /// Quantize `x` ([t][k], row-major) with the spec's formula:
     /// scale = fp16(max(amax/127, 2^-24)); q = rtne(x/scale).clamp(-127,127)
@@ -91,6 +96,40 @@ impl QAct {
                 self.gsum[ti * (k / GS) + g] = q[g * GS..(g + 1) * GS].iter().map(|&v| v as i32).sum();
             }
         }
+        if t >= 2 {
+            let pairs = t.div_ceil(2);
+            let groups = k / GS;
+            self.gsum2.resize(pairs * groups * 4, 0.0);
+            for p in 0..pairs {
+                for g in 0..groups {
+                    let g0 = self.gsum[2 * p * groups + g] as f32;
+                    let g1 = if 2 * p + 1 < t { self.gsum[(2 * p + 1) * groups + g] as f32 } else { 0.0 };
+                    self.gsum2[(p * groups + g) * 4..(p * groups + g) * 4 + 4].copy_from_slice(&[g0, g1, g0, g1]);
+                }
+            }
+            self.xq2.resize(pairs * k * 2, 0);
+            for p in 0..pairs {
+                let t0 = 2 * p;
+                let t1 = 2 * p + 1;
+                for b in 0..k / 32 {
+                    let dst = &mut self.xq2[p * k * 2 + b * 64..p * k * 2 + b * 64 + 64];
+                    for half in 0..2 {
+                        // half 0 = evens (16), half 1 = odds (16)
+                        for part in 0..2 {
+                            // part 0 = first 8, part 1 = last 8
+                            for j in 0..8 {
+                                let src = b * 32 + half * 16 + part * 8 + j;
+                                let v0 = self.xq[t0 * k + src];
+                                let v1 = if t1 < t { self.xq[t1 * k + src] } else { 0 };
+                                let o = half * 32 + part * 16;
+                                dst[o + j] = v0;
+                                dst[o + 8 + j] = v1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -117,12 +156,65 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+fn use_i8mm() -> bool {
+    static U: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *U.get_or_init(|| {
+        if std::env::var_os("GLINT_NO_I8MM").is_some() {
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    })
+}
+
 unsafe fn kernel_rows(w: &Q4, a: &QAct, r0: usize, r1: usize, out: *mut f32) {
     let tab = f16_table();
     let g = w.k / GS;
     let t = a.t;
     let mut acc = [0f32; MAX_T];
-    for r in r0..r1 {
+    let mut start = r0;
+    #[cfg(target_arch = "aarch64")]
+    if t >= 2 && use_i8mm() {
+        use std::arch::aarch64::*;
+        let pairs = t.div_ceil(2);
+        let mut acc4 = [vdupq_n_f32(0.0); MAX_T / 2];
+        let mut r = r0;
+        while r + 1 < r1 {
+            for v in acc4[..pairs].iter_mut() {
+                *v = vdupq_n_f32(0.0);
+            }
+            let c0 = w.packed.add(r * w.k / 2);
+            let c1 = w.packed.add((r + 1) * w.k / 2);
+            for gi in 0..g {
+                let s0 = tab.get(*w.scale.add(r * g + gi));
+                let o0 = tab.get(*w.offset.add(r * g + gi));
+                let s1 = tab.get(*w.scale.add((r + 1) * g + gi));
+                let o1 = tab.get(*w.offset.add((r + 1) * g + gi));
+                let sv = [s0, s0, s1, s1];
+                let ov = [o0, o0, o1, o1];
+                group_mmla(c0.add(gi * GS / 2), c1.add(gi * GS / 2), a, gi, vld1q_f32(sv.as_ptr()), vld1q_f32(ov.as_ptr()), &mut acc4[..pairs]);
+            }
+            for p in 0..pairs {
+                let v = acc4[p];
+                let (t0, t1) = (2 * p, 2 * p + 1);
+                *out.add(t0 * w.n + r) = vgetq_lane_f32::<0>(v) * a.xs[t0];
+                *out.add(t0 * w.n + r + 1) = vgetq_lane_f32::<2>(v) * a.xs[t0];
+                if t1 < t {
+                    *out.add(t1 * w.n + r) = vgetq_lane_f32::<1>(v) * a.xs[t1];
+                    *out.add(t1 * w.n + r + 1) = vgetq_lane_f32::<3>(v) * a.xs[t1];
+                }
+            }
+            r += 2;
+        }
+        start = r;
+    }
+    for r in start..r1 {
         for v in acc[..t].iter_mut() {
             *v = 0.0;
         }
@@ -168,6 +260,69 @@ unsafe fn group_dot(cg: *const u8, a: &QAct, gi: usize, s: f32, o: f32, acc: &mu
         let gs = *a.gsum.get_unchecked(ti * gcount + gi);
         acc[ti] += s * (isum as f32 + o * gs as f32);
     }
+}
+
+/// Two weight rows x all token pairs with SMMLA (2x8 · 8x2 int8 -> 2x2 int32).
+/// acc4[p] lanes = [row0·tok0, row0·tok1, row1·tok0, row1·tok1].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn group_mmla(
+    c0: *const u8,
+    c1: *const u8,
+    a: &QAct,
+    gi: usize,
+    sv: std::arch::aarch64::float32x4_t,
+    ov: std::arch::aarch64::float32x4_t,
+    acc4: &mut [std::arch::aarch64::float32x4_t],
+) {
+    use std::arch::aarch64::*;
+    let mask = vdupq_n_u8(15);
+    let k = a.k;
+    let groups = k / GS;
+    let mut wv = [vdupq_n_s8(0); 32];
+    for b in 0..8 {
+        let v0 = vld1q_u8(c0.add(b * 16));
+        let v1 = vld1q_u8(c1.add(b * 16));
+        let l0 = vreinterpretq_s64_u8(vandq_u8(v0, mask));
+        let l1 = vreinterpretq_s64_u8(vandq_u8(v1, mask));
+        let h0 = vreinterpretq_s64_u8(vshrq_n_u8::<4>(v0));
+        let h1 = vreinterpretq_s64_u8(vshrq_n_u8::<4>(v1));
+        wv[b * 4] = vreinterpretq_s8_s64(vzip1q_s64(l0, l1));
+        wv[b * 4 + 1] = vreinterpretq_s8_s64(vzip2q_s64(l0, l1));
+        wv[b * 4 + 2] = vreinterpretq_s8_s64(vzip1q_s64(h0, h1));
+        wv[b * 4 + 3] = vreinterpretq_s8_s64(vzip2q_s64(h0, h1));
+    }
+    for (p, acc) in acc4.iter_mut().enumerate() {
+        let x = a.xq2.as_ptr().add(p * k * 2 + gi * GS * 2);
+        let mut sa = vdupq_n_s32(0);
+        let mut sb = vdupq_n_s32(0);
+        for b in 0..8 {
+            let xb = x.add(b * 64);
+            sa = smmla(sa, wv[b * 4], vld1q_s8(xb));
+            sb = smmla(sb, wv[b * 4 + 1], vld1q_s8(xb.add(16)));
+            sa = smmla(sa, wv[b * 4 + 2], vld1q_s8(xb.add(32)));
+            sb = smmla(sb, wv[b * 4 + 3], vld1q_s8(xb.add(48)));
+        }
+        let r = vcvtq_f32_s32(vaddq_s32(sa, sb));
+        let gs = vld1q_f32(a.gsum2.as_ptr().add((p * groups + gi) * 4));
+        // acc += s * (isum + off * gsum)
+        *acc = vfmaq_f32(*acc, sv, vfmaq_f32(r, ov, gs));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn smmla(
+    mut acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    std::arch::asm!(
+        "smmla {0:v}.4s, {1:v}.16b, {2:v}.16b",
+        inout(vreg) acc, in(vreg) a, in(vreg) b,
+        options(pure, nomem, nostack)
+    );
+    acc
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -232,7 +387,7 @@ mod tests {
     use crate::num::f32_to_f16;
     #[test]
     fn kernel_matches_reference() {
-        let (n, k, t) = (37, 512, 3);
+        for &(n, k, t) in &[(37usize, 512usize, 3usize), (36, 768, 2), (35, 256, 1), (40, 512, 5), (33, 256, 16)] {
         let mut seed = 12345u64;
         let mut rnd = || {
             seed ^= seed << 13;
@@ -253,7 +408,8 @@ mod tests {
         matmul(&pool, &w, &a, &mut out);
         for i in 0..t * n {
             let d = (out[i] - reference[i]).abs();
-            assert!(d <= 1e-4 * reference[i].abs().max(1.0), "i={i} {} vs {}", out[i], reference[i]);
+            assert!(d <= 1e-4 * reference[i].abs().max(1.0), "n={n} t={t} i={i} {} vs {}", out[i], reference[i]);
+        }
         }
     }
 }

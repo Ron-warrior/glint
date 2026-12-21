@@ -4,6 +4,8 @@
 
 pub mod chat;
 pub mod config;
+pub mod cpu;
+pub mod draft;
 pub mod engine;
 pub mod format;
 pub mod mmap;
