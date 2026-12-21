@@ -1,7 +1,7 @@
 name: build
 on: [push, workflow_dispatch]
 jobs:
-  apk:
+  engine:
     runs-on: ubuntu-24.04-arm        # native arm64: builds the engine without an NDK
     steps:
       - uses: actions/checkout@v4
@@ -11,8 +11,23 @@ jobs:
         run: |
           cargo test --release -p glint-core
           cargo build --release --target aarch64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: target/aarch64-unknown-linux-musl/release/glint
+  apk:
+    needs: engine
+    runs-on: ubuntu-24.04            # AGP downloads an x86-64 aapt2; Google ships no arm64 one
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: dist
+      - name: Put engine in jniLibs
+        run: |
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp target/aarch64-unknown-linux-musl/release/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
+          cp dist/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: android-actions/setup-android@v4
@@ -26,4 +41,4 @@ jobs:
           name: glint
           path: |
             android/app/build/outputs/apk/release/*.apk
-            target/aarch64-unknown-linux-musl/release/glint
+            dist/glint
