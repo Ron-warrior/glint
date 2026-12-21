@@ -1,0 +1,10 @@
+[package]
+name = "glint-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+fancy-regex = "0.14"
+libc = "0.2"
