@@ -46,8 +46,9 @@ impl Tune {
         let v: Value = serde_json::from_slice(&std::fs::read(tune_path(model)).ok()?).ok()?;
         let d = Tune::default();
         let all = crate::cpu::topology().all.len().max(1);
+        let ver = v["version"].as_u64().unwrap_or(1);
         let saved = v["threads"].as_u64().map(|x| x as usize).filter(|&x| x >= 1);
-        let threads = if v["version"].as_u64().unwrap_or(1) >= Tune::VERSION {
+        let threads = if ver >= Tune::VERSION {
             saved.unwrap_or(d.threads)
         } else {
             // keep the old tuned count if it was already at least the big cores
@@ -59,7 +60,8 @@ impl Tune {
             lanes: v["lanes"].as_u64().map(|x| x as usize).unwrap_or(d.lanes),
             chunk_mb: v["chunk_mb"].as_u64().map(|x| x as usize).unwrap_or(d.chunk_mb),
             threads,
-            gpu_share: v["gpu_share"].as_f64().unwrap_or(0.0) as f32,
+            // v1 GPU share was measured against the broken 3-thread CPU result
+            gpu_share: if ver >= Tune::VERSION { v["gpu_share"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 },
             budget_gb: v["budget_gb"].as_f64(),
         })
     }
@@ -429,12 +431,20 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     // HyperOS swapping our weights out (zram or "Memory extension") makes pinned
     // layers slower than streaming them: give memory back if that is happening
     let swapped = swapped_gb();
+    let avail = memory()["available_gb"].as_f64().unwrap_or(0.0);
     if swapped > 0.1 && budget_gb > 0.0 {
         let nb = (budget_gb - swapped - 0.5).max(1.0);
         log(&format!("{swapped:.2} GB of Glint's memory was swapped out: lowering the RAM budget to {nb:.1} GB"));
         t.budget_gb = Some(nb);
+    } else if avail > 1.5 && budget_gb > 0.0 {
+        // RAM no layer is using: pin more layers (each pinned layer skips a flash read per pass)
+        let nb = (budget_gb + avail - 1.0).min(8.5);
+        log(&format!("{avail:.2} GB of RAM is free: raising the RAM budget from {budget_gb:.1} to {nb:.1} GB"));
+        t.budget_gb = Some(nb);
     }
-    rep["budget_gb"] = json!(t.budget_gb.unwrap_or(budget_gb));
+    let effective = t.budget_gb.unwrap_or(budget_gb);
+    rep["budget_gb"] = json!(effective);
+    rep["budget_changed"] = json!(t.budget_gb.map(|b| (b - budget_gb).abs() > 0.2).unwrap_or(false));
     t.save(model).map_err(|e| e.to_string())?;
     rep["tune"] = json!({"direct": t.direct, "lanes": t.lanes, "chunk_mb": t.chunk_mb, "threads": t.threads, "gpu_share": t.gpu_share});
     Ok(TuneReport { tune: t, report: rep })
@@ -446,6 +456,15 @@ pub fn text_report(v: &Value) -> String {
     let m = &v["system"]["memory"];
     s += &format!("RAM: {} GB total, {} GB free. Swap {} GB (on flash: {} GB). Engine swapped out: {} GB\n",
         m["total_gb"], m["available_gb"], m["swap_total_gb"], m["flash_swap_gb"], m["engine_swapped_gb"]);
+    if let Some(p) = v.get("plan") {
+        s += &format!("Plan: {} of {} layers in RAM, {:.1} GB streamed per pass, ring {} buffers, lm_head {}\n",
+            p["layers_in_ram"], p["layers_total"], p["streamed_gb"].as_f64().unwrap_or(0.0), p["ring"],
+            if p["lm_head_pinned"].as_bool() == Some(true) { "in RAM" } else { "streamed" });
+    }
+    if let Some(b) = v.get("budget_gb") {
+        let note = if v.get("budget_changed").and_then(|x| x.as_bool()).unwrap_or(false) { " (restart engine to apply)" } else { "" };
+        s += &format!("RAM budget (weights + drafter): {:.1} GB{note}\n", b.as_f64().unwrap_or(0.0));
+    }
     s += &format!("Flash: best {} GB/s ({})\n", v["flash"]["best_gbps"], v["tune"]);
     if let Some(rows) = v["cpu"]["tried"].as_array() {
         for r in rows {

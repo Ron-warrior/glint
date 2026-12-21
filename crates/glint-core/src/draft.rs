@@ -291,7 +291,7 @@ impl Drafter {
         // fc in chunks (activation width 33280)
         for start in (0..n).step_by(64) {
             let m = (n - start).min(64);
-            qa.quantize(&feats[start * self.fc.k..(start + m) * self.fc.k], m, self.fc.k);
+            qa.quantize_pooled(pool, &feats[start * self.fc.k..(start + m) * self.fc.k], m, self.fc.k);
             matmul(pool, &self.fc, &qa, &mut c[start * d..(start + m) * d]);
         }
         for i in 0..n {
@@ -302,7 +302,7 @@ impl Drafter {
         let mut k = vec![0f32; n * kvd];
         let mut v = vec![0f32; n * kvd];
         for l in 0..self.layers.len() {
-            qa.quantize(&c, n, d);
+            qa.quantize_pooled(pool, &c, n, d);
             matmul(pool, &self.layers[l].k, &qa, &mut k);
             matmul(pool, &self.layers[l].v, &qa, &mut v);
             for i in 0..n {
@@ -390,7 +390,7 @@ impl Drafter {
             }
             bf16_matmul(pool, &l.attn_conv.proj, &x, b, &mut dynk);
             self.conv(&mut x, b, &dynk, 0, &l.attn_conv.base, 0);
-            qa.quantize(&x, b, d);
+            qa.quantize_pooled(pool, &x, b, d);
             matmul(pool, &l.q, &qa, &mut q);
             matmul(pool, &l.k, &qa, &mut kk);
             matmul(pool, &l.v, &qa, &mut vv);
@@ -460,7 +460,7 @@ impl Drafter {
                     unsafe { std::ptr::copy_nonoverlapping(acc.as_ptr(), ap.0.add(t * qd + hq * hd), hd) };
                 }
             });
-            qa.quantize(&att, b, qd);
+            qa.quantize_pooled(pool, &att, b, qd);
             matmul(pool, &l.o, &qa, &mut o);
             self.conv(&mut o, b, &dynk, 1, &l.attn_conv.base, 1);
             for i in 0..b * d {
@@ -473,13 +473,13 @@ impl Drafter {
             }
             bf16_matmul(pool, &l.mlp_conv.proj, &x, b, &mut dynk);
             self.conv(&mut x, b, &dynk, 0, &l.mlp_conv.base, 0);
-            qa.quantize(&x, b, d);
+            qa.quantize_pooled(pool, &x, b, d);
             matmul(pool, &l.gate, &qa, &mut g);
             matmul(pool, &l.up, &qa, &mut u);
             for i in 0..b * self.inter {
                 g[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
             }
-            qa.quantize(&g, b, self.inter);
+            qa.quantize_pooled(pool, &g, b, self.inter);
             matmul(pool, &l.down, &qa, &mut o);
             self.conv(&mut o, b, &dynk, 1, &l.mlp_conv.base, 1);
             for i in 0..b * d {
@@ -492,7 +492,7 @@ impl Drafter {
         for t in 0..n {
             rms_w(&mut out[t * d..(t + 1) * d], &self.norm, self.eps);
         }
-        qa.quantize(&out, n, d);
+        qa.quantize_pooled(pool, &out, n, d);
         let vocab = lm_head.n;
         let mut logits = vec![0f32; n * vocab];
         matmul(pool, lm_head, &qa, &mut logits);

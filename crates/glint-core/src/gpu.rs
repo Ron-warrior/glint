@@ -10,7 +10,7 @@
 //! weights ((q + offset) * scale, fp16 per 256 group) against per-token symmetric
 //! INT8 activations, integer dot products per group, fp32 epilogue.
 
-use crate::q4::{QAct, Q4};
+use crate::q4::{QActView, Q4};
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -364,7 +364,7 @@ impl Gpu {
     }
 
     /// Launch rows [r0, w.n) on the GPU. Returns a guard; `finish` copies the result rows into `out`.
-    fn launch(&self, w: &Q4, a: &QAct, r0: usize) -> Option<Pending<'_>> {
+    fn launch(&self, w: &Q4, a: &QActView, r0: usize) -> Option<Pending<'_>> {
         let mut s = self.lock.lock().unwrap();
         let (t, k, n) = (a.t, a.k, w.n);
         let g = k / 256;
@@ -427,7 +427,7 @@ impl Pending<'_> {
 
 /// Try to run part of a matmul on the GPU. Returns the first row the GPU took
 /// (the CPU must do rows [0, that)) and a finisher, or None to stay on the CPU.
-pub fn split(w: &Q4, a: &QAct) -> Option<(usize, impl FnOnce(&mut [f32]))> {
+pub fn split(w: &Q4, a: &QActView) -> Option<(usize, impl FnOnce(&mut [f32]))> {
     let sh = share();
     if sh <= 0.0 || a.t < MIN_T.load(Ordering::Relaxed) as usize || a.t > 16 {
         return None;
