@@ -1,0 +1,29 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-24.04-arm        # native arm64: builds the engine without an NDK
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-unknown-linux-musl }
+      - name: Engine (static arm64, runs on Android)
+        run: |
+          cargo test --release -p glint-core
+          cargo build --release --target aarch64-unknown-linux-musl
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-unknown-linux-musl/release/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.11.1" }
+      - name: APK
+        working-directory: android
+        run: gradle assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glint
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            target/aarch64-unknown-linux-musl/release/glint
