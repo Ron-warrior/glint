@@ -1,0 +1,217 @@
+//! Minimal local HTTP server (no dependencies): OpenAI-compatible
+//! `/v1/chat/completions` with SSE streaming, plus `/v1/status` for the app.
+
+use crate::{chat_options, load_engine, Opts};
+use glint_core::chat::{Event, Message};
+use glint_core::engine::{Engine, GenParams};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct State {
+    engine: Mutex<Option<Engine>>,
+    status: Mutex<Value>,
+    cancel: AtomicBool,
+    opts: Opts,
+}
+
+pub fn serve(o: Opts) {
+    let addr = format!("{}:{}", o.host, o.port);
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
+        eprintln!("bind {addr}: {e}");
+        std::process::exit(1)
+    });
+    eprintln!("[glint] listening on http://{addr}");
+    let st = Arc::new(State {
+        engine: Mutex::new(None),
+        status: Mutex::new(json!({"state": "loading", "log": []})),
+        cancel: AtomicBool::new(false),
+        opts: o,
+    });
+    {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let mut log = |m: &str| {
+                eprintln!("[glint] {m}");
+                let mut s = st.status.lock().unwrap();
+                s["message"] = json!(m);
+                if let Some(a) = s["log"].as_array_mut() {
+                    a.push(json!(m));
+                    if a.len() > 50 {
+                        a.remove(0);
+                    }
+                }
+            };
+            match load_engine(&st.opts, &mut log) {
+                Ok(e) => {
+                    let p = &e.model.store.plan;
+                    let mut s = st.status.lock().unwrap();
+                    s["state"] = json!("ready");
+                    s["plan"] = json!({
+                        "layers_in_ram": p.pinned_count(), "layers_total": p.pinned.len(),
+                        "streamed_gb_per_pass": p.streamed_bytes_per_pass() as f64 / 1e9,
+                        "budget_gb": p.budget as f64 / 1e9, "summary": p.describe(),
+                    });
+                    drop(s);
+                    *st.engine.lock().unwrap() = Some(e);
+                }
+                Err(err) => {
+                    let mut s = st.status.lock().unwrap();
+                    s["state"] = json!("error");
+                    s["message"] = json!(err);
+                }
+            }
+        });
+    }
+    for conn in listener.incoming() {
+        let Ok(c) = conn else { continue };
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let _ = handle(c, &st);
+        });
+    }
+}
+
+fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
+    let b = body.to_string();
+    write!(
+        c,
+        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    )
+}
+
+fn handle(mut c: TcpStream, st: &State) -> std::io::Result<()> {
+    let mut r = BufReader::new(c.try_clone()?);
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h)?;
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    match (method.as_str(), path.as_str()) {
+        ("OPTIONS", _) => write!(c, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST\r\nConnection: close\r\n\r\n"),
+        ("GET", "/v1/status") | ("GET", "/status") => {
+            let s = st.status.lock().unwrap().clone();
+            respond(&mut c, 200, &s)
+        }
+        ("GET", "/v1/models") => respond(&mut c, 200, &json!({"object":"list","data":[{"id":"glimmer_1_5","object":"model","owned_by":"meta"}]})),
+        ("POST", "/v1/cancel") => {
+            st.cancel.store(true, Ordering::Relaxed);
+            respond(&mut c, 200, &json!({"ok": true}))
+        }
+        ("POST", "/v1/chat/completions") => chat(c, st, &body),
+        _ => respond(&mut c, 404, &json!({"error": "not found"})),
+    }
+}
+
+fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return respond(&mut c, 400, &json!({"error": e.to_string()})),
+    };
+    let msgs: Vec<Message> = req["messages"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|m| Message {
+                    role: m["role"].as_str().unwrap_or("user").into(),
+                    content: match &m["content"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
+                        _ => String::new(),
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stream = req["stream"].as_bool().unwrap_or(false);
+    let effort = req["reasoning_effort"].as_str().unwrap_or(&st.opts.effort).to_string();
+    let mut sampler = st.opts.sampler.clone();
+    if let Some(t) = req["temperature"].as_f64() {
+        sampler.temperature = t as f32;
+    }
+    if let Some(t) = req["top_p"].as_f64() {
+        sampler.top_p = t as f32;
+    }
+    let max_new = req["max_tokens"].as_u64().unwrap_or(8192) as usize;
+    let mut guard = st.engine.lock().unwrap();
+    let Some(engine) = guard.as_mut() else {
+        return respond(&mut c, 503, &json!({"error": "model still loading"}));
+    };
+    st.cancel.store(false, Ordering::Relaxed);
+    let id = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    if stream {
+        write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
+    }
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut alive = true;
+    let send = |c: &mut TcpStream, v: Value| -> bool { write!(c, "data: {}\n\n", v).and_then(|_| c.flush()).is_ok() };
+    let params = GenParams { max_new, sampler };
+    let mut cs = c.try_clone()?;
+    let mut cs2 = c.try_clone()?;
+    let stats = engine.chat(
+        &msgs,
+        &chat_options(&effort),
+        &params,
+        &st.cancel,
+        &mut |done, total| {
+            if stream {
+                send(&mut cs2, json!({"id": id, "object": "glint.progress", "prefill": {"done": done, "total": total}}));
+            }
+        },
+        &mut |ev, s| {
+            if let Event::Text { channel, text } = ev {
+                let delta = if channel == "self" {
+                    reasoning.push_str(text);
+                    json!({"reasoning_content": text})
+                } else {
+                    content.push_str(text);
+                    json!({"content": text})
+                };
+                if stream && alive {
+                    alive = send(&mut cs, json!({
+                        "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+                        "glint": {"tok_s": s.tok_per_sec(), "tokens": s.gen_tokens}
+                    }));
+                }
+            }
+            alive
+        },
+    );
+    let usage = json!({
+        "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.gen_tokens,
+        "glint": {"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
+                   "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted}
+    });
+    if stream {
+        send(&mut c, json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": usage}));
+        write!(c, "data: [DONE]\n\n")?;
+        Ok(())
+    } else {
+        respond(&mut c, 200, &json!({
+            "id": id, "object": "chat.completion", "model": "glimmer_1_5",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content, "reasoning_content": reasoning}, "finish_reason": "stop"}],
+            "usage": usage
+        }))
+    }
+}
