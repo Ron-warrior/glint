@@ -1,0 +1,9 @@
+[package]
+name = "glint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-core = { path = "../glint-core" }
+serde_json = "1"
