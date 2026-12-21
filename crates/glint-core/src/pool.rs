@@ -44,12 +44,14 @@ impl Pool {
     pub fn new(n: usize) -> Pool {
         let shared = Arc::new(Shared { gen: AtomicU64::new(0), job: Mutex::new(None), stop: AtomicBool::new(false) });
         let mut handles = Vec::new();
-        let big = crate::cpu::topology().big.len();
+        // Each thread gets its own core: the caller runs on the best core
+        // (X4), workers on the next best ones (A720s, then A520s). Two threads
+        // never share a core while there are free cores left.
+        let order = crate::cpu::scheduling_order();
         for i in 1..n.max(1) {
             let s = shared.clone();
-            // first fill the big cores (X4 + A720s), extra threads may use any core
-            let on_big = i < big;
-            handles.push(thread::spawn(move || worker(s, on_big)));
+            let cpu = order.get(i).copied();
+            handles.push(thread::spawn(move || worker(s, cpu)));
         }
         let threads = handles.iter().map(|h| h.thread().clone()).collect();
         Pool { shared, threads, handles }
@@ -62,6 +64,8 @@ impl Pool {
         if n == 0 {
             return;
         }
+        // The caller does its share of the work, on the best core.
+        crate::cpu::pin_caller_best();
         if n == 1 || self.threads.is_empty() {
             for i in 0..n {
                 f(i);
@@ -90,11 +94,9 @@ impl Pool {
     }
 }
 
-fn worker(s: Arc<Shared>, on_big: bool) {
-    if on_big {
-        crate::cpu::pin_current_to_big();
-    } else {
-        crate::cpu::pin_current_to_all();
+fn worker(s: Arc<Shared>, cpu: Option<usize>) {
+    if let Some(c) = cpu {
+        crate::cpu::pin_current_to_cpu(c);
     }
     let mut seen = 0u64;
     loop {

@@ -59,7 +59,7 @@ fn parse(args: &[String]) -> Opts {
         model,
         budget: auto_budget(3 << 29),
         ring: 3,
-        threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).max(1),
+        threads: glint_core::cpu::default_threads(),
         ctx: 32768,
         effort: "high".into(),
         draft: 15,

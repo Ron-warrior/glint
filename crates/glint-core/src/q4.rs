@@ -254,15 +254,22 @@ unsafe fn group_dot(cg: *const u8, a: &QAct, gi: usize, s: f32, o: f32, acc: &mu
     let gcount = k / GS;
     for ti in 0..acc.len() {
         let x = a.xq.as_ptr().add(ti * k + gi * GS);
+        // four independent chunks keep the SDOT pipeline busy
         let mut s0 = vdupq_n_s32(0);
         let mut s1 = vdupq_n_s32(0);
-        for b in 0..8 {
-            let xe = vld1q_s8(x.add(b * 32));
-            let xo = vld1q_s8(x.add(b * 32 + 16));
-            s0 = sdot(s0, lo[b], xe);
-            s1 = sdot(s1, hi[b], xo);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
+        for b in (0..8).step_by(2) {
+            let xe0 = vld1q_s8(x.add(b * 32));
+            let xo0 = vld1q_s8(x.add(b * 32 + 16));
+            let xe1 = vld1q_s8(x.add((b + 1) * 32));
+            let xo1 = vld1q_s8(x.add((b + 1) * 32 + 16));
+            s0 = sdot(s0, lo[b], xe0);
+            s1 = sdot(s1, hi[b], xo0);
+            s2 = sdot(s2, lo[b + 1], xe1);
+            s3 = sdot(s3, hi[b + 1], xo1);
         }
-        let isum = vaddvq_s32(vaddq_s32(s0, s1));
+        let isum = vaddvq_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)));
         let gs = *a.gsum.get_unchecked(ti * gcount + gi);
         acc[ti] += s * (isum as f32 + o * gs as f32);
     }
@@ -300,16 +307,19 @@ unsafe fn group_mmla(
     }
     for (p, acc) in acc4.iter_mut().enumerate() {
         let x = a.xq2.as_ptr().add(p * k * 2 + gi * GS * 2);
-        let mut sa = vdupq_n_s32(0);
-        let mut sb = vdupq_n_s32(0);
+        // four independent SMMLA chains hide the instruction latency
+        let mut s0 = vdupq_n_s32(0);
+        let mut s1 = vdupq_n_s32(0);
+        let mut s2 = vdupq_n_s32(0);
+        let mut s3 = vdupq_n_s32(0);
         for b in 0..8 {
             let xb = x.add(b * 64);
-            sa = smmla(sa, wv[b * 4], vld1q_s8(xb));
-            sb = smmla(sb, wv[b * 4 + 1], vld1q_s8(xb.add(16)));
-            sa = smmla(sa, wv[b * 4 + 2], vld1q_s8(xb.add(32)));
-            sb = smmla(sb, wv[b * 4 + 3], vld1q_s8(xb.add(48)));
+            s0 = smmla(s0, wv[b * 4], vld1q_s8(xb));
+            s1 = smmla(s1, wv[b * 4 + 1], vld1q_s8(xb.add(16)));
+            s2 = smmla(s2, wv[b * 4 + 2], vld1q_s8(xb.add(32)));
+            s3 = smmla(s3, wv[b * 4 + 3], vld1q_s8(xb.add(48)));
         }
-        let r = vcvtq_f32_s32(vaddq_s32(sa, sb));
+        let r = vcvtq_f32_s32(vaddq_s32(vaddq_s32(s0, s1), vaddq_s32(s2, s3)));
         let gs = vld1q_f32(a.gsum2.as_ptr().add((p * groups + gi) * 4));
         // acc += s * (isum + off * gsum)
         *acc = vfmaq_f32(*acc, sv, vfmaq_f32(r, ov, gs));

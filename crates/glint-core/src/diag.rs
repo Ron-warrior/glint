@@ -39,20 +39,32 @@ pub fn tune_path(model: &Path) -> PathBuf {
 }
 
 impl Tune {
+    /// Format version. v1 files were tuned when a CPU-time quota hid half the
+    /// cores, so their thread count is not trusted.
+    pub const VERSION: u64 = 2;
     pub fn load(model: &Path) -> Option<Tune> {
         let v: Value = serde_json::from_slice(&std::fs::read(tune_path(model)).ok()?).ok()?;
         let d = Tune::default();
+        let all = crate::cpu::topology().all.len().max(1);
+        let saved = v["threads"].as_u64().map(|x| x as usize).filter(|&x| x >= 1);
+        let threads = if v["version"].as_u64().unwrap_or(1) >= Tune::VERSION {
+            saved.unwrap_or(d.threads)
+        } else {
+            // keep the old tuned count if it was already at least the big cores
+            saved.unwrap_or(d.threads).max(d.threads)
+        }
+        .clamp(1, all);
         Some(Tune {
             direct: v["direct"].as_bool().unwrap_or(d.direct),
             lanes: v["lanes"].as_u64().map(|x| x as usize).unwrap_or(d.lanes),
             chunk_mb: v["chunk_mb"].as_u64().map(|x| x as usize).unwrap_or(d.chunk_mb),
-            threads: v["threads"].as_u64().map(|x| x as usize).unwrap_or(d.threads),
+            threads,
             gpu_share: v["gpu_share"].as_f64().unwrap_or(0.0) as f32,
             budget_gb: v["budget_gb"].as_f64(),
         })
     }
     pub fn save(&self, model: &Path) -> std::io::Result<()> {
-        let v = json!({"direct": self.direct, "lanes": self.lanes, "chunk_mb": self.chunk_mb,
+        let v = json!({"version": Tune::VERSION, "direct": self.direct, "lanes": self.lanes, "chunk_mb": self.chunk_mb,
                        "threads": self.threads, "gpu_share": self.gpu_share, "budget_gb": self.budget_gb});
         std::fs::write(tune_path(model), serde_json::to_vec_pretty(&v).unwrap())
     }
@@ -109,10 +121,12 @@ pub fn swapped_gb() -> f64 {
 }
 
 pub fn cpus() -> Value {
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let t = crate::cpu::topology();
-    let v: Vec<Value> = (0..n)
-        .map(|c| {
+    let mut ids = t.all.clone();
+    ids.sort_unstable();
+    let v: Vec<Value> = ids
+        .iter()
+        .map(|&c| {
             let f = |x: &str| read_trim(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/{x}")).and_then(|s| s.parse::<u64>().ok());
             json!({"cpu": c, "big": t.big.contains(&c), "cur_mhz": f("scaling_cur_freq").map(|k| k / 1000),
                    "max_mhz": f("cpuinfo_max_freq").map(|k| k / 1000), "cap_mhz": f("scaling_max_freq").map(|k| k / 1000)})
@@ -338,14 +352,15 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     // ---- CPU threads ----
     log("measuring the cores");
     let topo = crate::cpu::topology();
-    let nb = topo.big.len();
-    let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(nb);
-    let mut cands = vec![nb];
-    if nb > 2 {
-        cands.push(nb - 1);
-    }
-    if all > nb + 1 {
-        cands.push(all - 1);
+    let nb = topo.big.len().max(1);
+    let all = topo.all.len().max(nb);
+    // Try all big cores, all cores, and one fewer of each (a CPU-time quota
+    // can make fewer threads than cores faster).
+    let mut cands: Vec<usize> = Vec::new();
+    for n in [nb, all, nb.saturating_sub(1), all.saturating_sub(1)] {
+        if n >= 1 && n <= all && !cands.contains(&n) {
+            cands.push(n);
+        }
     }
     let saved_cpu = crate::gpu::save_state();
     crate::gpu::restore_state((false, 0));
@@ -389,7 +404,7 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
         let base = est(best, best_pass);
         let mut best_est = base;
         if err < 1e-4 {
-            for sh in [0.15f32, 0.3, 0.45, 0.6] {
+            for sh in [0.08f32, 0.15, 0.25, 0.35, 0.5, 0.65] {
                 crate::gpu::set_share(sh);
                 let s16 = layer_secs(&pool, &gsynth, 16) * layers;
                 let e = est(shared_gbps, s16);
