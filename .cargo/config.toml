@@ -1,0 +1,6 @@
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+neon,+dotprod,+i8mm,+fp16"]
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+neon,+dotprod,+i8mm,+fp16", "-C", "target-feature=+crt-static"]
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-feature=+neon,+dotprod,+i8mm,+fp16"]
