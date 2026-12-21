@@ -64,26 +64,32 @@ impl Plan {
 }
 
 /// Choose a residency plan for a RAM budget (bytes for weights).
+/// The LM head is read twice per pass (target check + drafter), so it is
+/// pinned before any decoder layer; two streaming buffers come next.
 pub fn make_plan(h: &Header, budget: u64, ring: usize) -> Plan {
     let l = h.layers.len();
     let layer_bytes = h.layers.iter().map(|r| r.len).max().unwrap_or(0);
     let lm = h.lm_head.len;
-    let lm_head_pinned = budget > lm + layer_bytes * ring as u64;
+    let ring_want = ring.max(2);
+    let lm_head_pinned = budget >= lm + layer_bytes * 2;
     let mut left = budget.saturating_sub(if lm_head_pinned { lm } else { 0 });
     let all = layer_bytes * l as u64;
     let mut pinned = vec![false; l];
-    let ring = if left >= all { 0 } else { ring.max(2) };
-    if ring == 0 {
+    if left >= all {
         pinned.iter_mut().for_each(|p| *p = true);
-    } else {
-        left = left.saturating_sub(layer_bytes * ring as u64);
-        let p = ((left / layer_bytes.max(1)) as usize).min(l);
-        // spread pinned layers evenly so flash reads overlap compute uniformly
-        for i in 0..p {
-            pinned[(i * l) / p.max(1)] = true;
-        }
+        return Plan { budget, layer_bytes, pinned, ring: 0, lm_head_pinned };
     }
-    Plan { budget, layer_bytes, pinned, ring, lm_head_pinned }
+    let mut r = ring_want;
+    while r > 1 && layer_bytes * r as u64 > left {
+        r -= 1;
+    }
+    left = left.saturating_sub(layer_bytes * r as u64);
+    let p = ((left / layer_bytes.max(1)) as usize).min(l);
+    // spread pinned layers evenly so flash reads overlap compute uniformly
+    for i in 0..p {
+        pinned[(i * l) / p.max(1)] = true;
+    }
+    Plan { budget, layer_bytes, pinned, ring: r, lm_head_pinned }
 }
 
 /// Default budget: what the OS says is available, minus headroom for the app,

@@ -225,6 +225,76 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+// ---- pooled per-token helpers (wide prefill / drafter batches) ----
+fn crms_par(pool: &Pool, x: &[f32], w: *const u16, eps: f32, out: &mut [f32], t: usize, d: usize) {
+    if t < 8 {
+        for i in 0..t {
+            crms(&x[i * d..(i + 1) * d], w, eps, &mut out[i * d..(i + 1) * d]);
+        }
+        return;
+    }
+    let xp = P(x.as_ptr() as *mut f32);
+    let op = P(out.as_mut_ptr());
+    let wp = P(w as *mut u16);
+    pool.run(t, move |i| unsafe {
+        let xi = std::slice::from_raw_parts(xp.get().add(i * d), d);
+        let oi = std::slice::from_raw_parts_mut(op.get().add(i * d), d);
+        crms(xi, wp.get(), eps, oi);
+    });
+}
+fn sigmoid_gate_par(pool: &Pool, att: &mut [f32], g: &[f32], t: usize, qd: usize) {
+    if t < 8 {
+        for i in 0..t * qd {
+            att[i] *= sigmoid(g[i]);
+        }
+        return;
+    }
+    let ap = P(att.as_mut_ptr());
+    let gp = P(g.as_ptr() as *mut f32);
+    pool.run(t, move |i| unsafe {
+        let a = std::slice::from_raw_parts_mut(ap.get().add(i * qd), qd);
+        let gg = std::slice::from_raw_parts(gp.get().add(i * qd), qd);
+        for j in 0..qd {
+            a[j] *= sigmoid(gg[j]);
+        }
+    });
+}
+fn silu_mul_par(pool: &Pool, m1: &mut [f32], m2: &[f32], t: usize, inter: usize) {
+    if t < 8 {
+        for i in 0..t * inter {
+            m1[i] = silu(m1[i]) * m2[i];
+        }
+        return;
+    }
+    let p1 = P(m1.as_mut_ptr());
+    let p2 = P(m2.as_ptr() as *mut f32);
+    pool.run(t, move |i| unsafe {
+        let a = std::slice::from_raw_parts_mut(p1.get().add(i * inter), inter);
+        let b = std::slice::from_raw_parts(p2.get().add(i * inter), inter);
+        for j in 0..inter {
+            a[j] = silu(a[j]) * b[j];
+        }
+    });
+}
+fn softcap_par(pool: &Pool, logits: &mut [f32], m: f32, cap: f32) {
+    const CH: usize = 16384;
+    let n = logits.len();
+    if n <= CH * 2 {
+        logits.iter_mut().for_each(|z| *z = cap * ((*z * m) / cap).tanh());
+        return;
+    }
+    let p = P(logits.as_mut_ptr());
+    let tasks = n.div_ceil(CH);
+    pool.run(tasks, move |c| unsafe {
+        let s = c * CH;
+        let e = (s + CH).min(n);
+        let sl = std::slice::from_raw_parts_mut(p.get().add(s), e - s);
+        for z in sl {
+            *z = cap * ((*z * m) / cap).tanh();
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 struct P<T>(*mut T);
 unsafe impl<T> Send for P<T> {}
@@ -267,6 +337,14 @@ impl Model {
         Model { cfg, store, pool: Pool::new(threads), inv_freq, taps: Vec::new(), fwd_ns: Default::default(), passes: Default::default() }
     }
 
+    /// Change compute threads in place (the speed test applies its new choice live).
+    pub fn set_threads(&mut self, n: usize) {
+        let n = n.max(1);
+        if n != self.pool.threads() {
+            self.pool = Pool::new(n);
+        }
+    }
+
     /// Run `tokens` at positions kv.len.. ; returns logits for the last
     /// `want` positions (want=0 -> none, e.g. prompt prefill chunks).
     pub fn forward(&self, tokens: &[u32], kv: &mut KvCache, want: usize) -> Forward {
@@ -305,10 +383,8 @@ impl Model {
         for l in 0..c.layers {
             let (_guard, w): (_, LayerW) = self.store.layer(l);
             // --- attention
-            for i in 0..t {
-                crms(&x[i * d..(i + 1) * d], w.norms[0], c.rms_eps, &mut h[i * d..(i + 1) * d]);
-            }
-            qa.quantize(&h, t, d);
+            crms_par(&self.pool, &x, w.norms[0], c.rms_eps, &mut h, t, d);
+            qa.quantize_pooled(&self.pool, &h, t, d);
             matmul(&self.pool, &w.q, &qa, &mut q);
             matmul(&self.pool, &w.k, &qa, &mut k);
             matmul(&self.pool, &w.v, &qa, &mut v);
@@ -334,32 +410,22 @@ impl Model {
             }
             self.write_kv(&mut kv.layers[l], pos0, t, &k, &v);
             self.attention(&kv.layers[l], l, pos0, t, &q, &mut att);
-            for i in 0..t * qd {
-                att[i] *= sigmoid(g[i]);
-            }
-            qa.quantize(&att, t, qd);
+            sigmoid_gate_par(&self.pool, &mut att, &g, t, qd);
+            qa.quantize_pooled(&self.pool, &att, t, qd);
             matmul(&self.pool, &w.o, &qa, &mut o);
-            for i in 0..t {
-                crms(&o[i * d..(i + 1) * d], w.norms[1], c.post_norm_eps, &mut h[i * d..(i + 1) * d]);
-            }
+            crms_par(&self.pool, &o, w.norms[1], c.post_norm_eps, &mut h, t, d);
             for i in 0..t * d {
                 x[i] += h[i];
             }
             // --- MLP
-            for i in 0..t {
-                crms(&x[i * d..(i + 1) * d], w.norms[2], c.rms_eps, &mut h[i * d..(i + 1) * d]);
-            }
-            qa.quantize(&h, t, d);
+            crms_par(&self.pool, &x, w.norms[2], c.rms_eps, &mut h, t, d);
+            qa.quantize_pooled(&self.pool, &h, t, d);
             matmul(&self.pool, &w.mg, &qa, &mut m1);
             matmul(&self.pool, &w.mu, &qa, &mut m2);
-            for i in 0..t * c.inter {
-                m1[i] = silu(m1[i]) * m2[i];
-            }
-            qa.quantize(&m1, t, c.inter);
+            silu_mul_par(&self.pool, &mut m1, &m2, t, c.inter);
+            qa.quantize_pooled(&self.pool, &m1, t, c.inter);
             matmul(&self.pool, &w.md, &qa, &mut o);
-            for i in 0..t {
-                crms(&o[i * d..(i + 1) * d], w.norms[3], c.post_norm_eps, &mut h[i * d..(i + 1) * d]);
-            }
+            crms_par(&self.pool, &o, w.norms[3], c.post_norm_eps, &mut h, t, d);
             for i in 0..t * d {
                 x[i] += h[i];
             }
@@ -390,12 +456,12 @@ impl Model {
                 r[j] *= self.store.final_norm[j];
             }
         }
-        qa.quantize(&fin, want, d);
+        qa.quantize_pooled(&self.pool, &fin, want, d);
         let head = self.store.lm_head();
         let mut logits = vec![0f32; want * head.n];
         matmul(&self.pool, &head, &qa, &mut logits);
         let (m, cap) = (c.output_multiplier, c.softcap);
-        logits.iter_mut().for_each(|z| *z = cap * ((*z * m) / cap).tanh());
+        softcap_par(&self.pool, &mut logits, m, cap);
         self.account(t_start);
         Forward { logits, n: want, taps }
     }

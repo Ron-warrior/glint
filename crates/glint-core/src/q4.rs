@@ -63,83 +63,168 @@ pub struct QAct {
     pub gsum2: Vec<f32>,
 }
 
+/// Borrowed activation view for one matmul call: a whole QAct or a token
+/// slice of it (long passes are tiled so activations stay in cache).
+#[derive(Clone, Copy)]
+pub struct QActView<'a> {
+    pub t: usize,
+    pub k: usize,
+    pub xq: &'a [i8],
+    pub xs: &'a [f32],
+    pub gsum: &'a [i32],
+    pub xq2: &'a [i8],
+    pub gsum2: &'a [f32],
+}
+
+/// One token row: scale, int8 codes (32-column blocked) and group sums.
+fn quant_row(row: &[f32], q: &mut [i8], gsum: &mut [i32]) -> f32 {
+    let k = row.len();
+    let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let s = fp16_round((amax / 127.0).max(2f32.powi(-24)));
+    for b in 0..k / 32 {
+        for j in 0..16 {
+            let e = (row[b * 32 + 2 * j] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
+            let o = (row[b * 32 + 2 * j + 1] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
+            q[b * 32 + j] = e;
+            q[b * 32 + 16 + j] = o;
+        }
+    }
+    for g in 0..k / GS {
+        gsum[g] = q[g * GS..(g + 1) * GS].iter().map(|&v| v as i32).sum();
+    }
+    s
+}
+
 impl QAct {
     pub fn new() -> QAct {
         QAct { t: 0, k: 0, xq: Vec::new(), xs: Vec::new(), gsum: Vec::new(), xq2: Vec::new(), gsum2: Vec::new() }
+    }
+    fn alloc(&mut self, t: usize, k: usize) {
+        self.t = t;
+        self.k = k;
+        self.xq.resize(t * k, 0);
+        self.xs.resize(t, 0.0);
+        self.gsum.resize(t * (k / GS), 0);
     }
     /// Quantize `x` ([t][k], row-major) with the spec's formula:
     /// scale = fp16(max(amax/127, 2^-24)); q = rtne(x/scale).clamp(-127,127)
     pub fn quantize(&mut self, x: &[f32], t: usize, k: usize) {
         assert_eq!(x.len(), t * k);
         assert!(k % GS == 0);
-        self.t = t;
-        self.k = k;
-        self.xq.resize(t * k, 0);
-        self.xs.resize(t, 0.0);
-        self.gsum.resize(t * (k / GS), 0);
-        let min = 2f32.powi(-24);
+        self.alloc(t, k);
+        let g = k / GS;
         for ti in 0..t {
-            let row = &x[ti * k..(ti + 1) * k];
-            let amax = row.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let s = fp16_round((amax / 127.0).max(min));
+            let s = quant_row(&x[ti * k..(ti + 1) * k], &mut self.xq[ti * k..(ti + 1) * k], &mut self.gsum[ti * g..(ti + 1) * g]);
             self.xs[ti] = s;
-            let q = &mut self.xq[ti * k..(ti + 1) * k];
-            for b in 0..k / 32 {
-                for j in 0..16 {
-                    let e = (row[b * 32 + 2 * j] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
-                    let o = (row[b * 32 + 2 * j + 1] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
-                    q[b * 32 + j] = e;
-                    q[b * 32 + 16 + j] = o;
-                }
-            }
-            for g in 0..k / GS {
-                self.gsum[ti * (k / GS) + g] = q[g * GS..(g + 1) * GS].iter().map(|&v| v as i32).sum();
+        }
+        self.finish_pairs();
+    }
+    /// `quantize` split across the thread pool (wide prefill / drafter batches).
+    pub fn quantize_pooled(&mut self, pool: &Pool, x: &[f32], t: usize, k: usize) {
+        if t < 8 {
+            return self.quantize(x, t, k);
+        }
+        assert_eq!(x.len(), t * k);
+        assert!(k % GS == 0);
+        self.alloc(t, k);
+        let g = k / GS;
+        let xa = x.as_ptr() as usize;
+        let qa = self.xq.as_mut_ptr() as usize;
+        let sa = self.xs.as_mut_ptr() as usize;
+        let ga = self.gsum.as_mut_ptr() as usize;
+        pool.run(t, move |ti| unsafe {
+            let row = std::slice::from_raw_parts((xa as *const f32).add(ti * k), k);
+            let q = std::slice::from_raw_parts_mut((qa as *mut i8).add(ti * k), k);
+            let gs = std::slice::from_raw_parts_mut((ga as *mut i32).add(ti * g), g);
+            *(sa as *mut f32).add(ti) = quant_row(row, q, gs);
+        });
+        self.finish_pairs();
+    }
+    fn finish_pairs(&mut self) {
+        let (t, k) = (self.t, self.k);
+        if t < 2 {
+            return;
+        }
+        let pairs = t.div_ceil(2);
+        let groups = k / GS;
+        self.gsum2.resize(pairs * groups * 4, 0.0);
+        for p in 0..pairs {
+            for g in 0..groups {
+                let g0 = self.gsum[2 * p * groups + g] as f32;
+                let g1 = if 2 * p + 1 < t { self.gsum[(2 * p + 1) * groups + g] as f32 } else { 0.0 };
+                self.gsum2[(p * groups + g) * 4..(p * groups + g) * 4 + 4].copy_from_slice(&[g0, g1, g0, g1]);
             }
         }
-        if t >= 2 {
-            let pairs = t.div_ceil(2);
-            let groups = k / GS;
-            self.gsum2.resize(pairs * groups * 4, 0.0);
-            for p in 0..pairs {
-                for g in 0..groups {
-                    let g0 = self.gsum[2 * p * groups + g] as f32;
-                    let g1 = if 2 * p + 1 < t { self.gsum[(2 * p + 1) * groups + g] as f32 } else { 0.0 };
-                    self.gsum2[(p * groups + g) * 4..(p * groups + g) * 4 + 4].copy_from_slice(&[g0, g1, g0, g1]);
-                }
-            }
-            self.xq2.resize(pairs * k * 2, 0);
-            for p in 0..pairs {
-                let t0 = 2 * p;
-                let t1 = 2 * p + 1;
-                for b in 0..k / 32 {
-                    let dst = &mut self.xq2[p * k * 2 + b * 64..p * k * 2 + b * 64 + 64];
-                    for half in 0..2 {
-                        // half 0 = evens (16), half 1 = odds (16)
-                        for part in 0..2 {
-                            // part 0 = first 8, part 1 = last 8
-                            for j in 0..8 {
-                                let src = b * 32 + half * 16 + part * 8 + j;
-                                let v0 = self.xq[t0 * k + src];
-                                let v1 = if t1 < t { self.xq[t1 * k + src] } else { 0 };
-                                let o = half * 32 + part * 16;
-                                dst[o + j] = v0;
-                                dst[o + 8 + j] = v1;
-                            }
+        self.xq2.resize(pairs * k * 2, 0);
+        for p in 0..pairs {
+            let t0 = 2 * p;
+            let t1 = 2 * p + 1;
+            for b in 0..k / 32 {
+                let dst = &mut self.xq2[p * k * 2 + b * 64..p * k * 2 + b * 64 + 64];
+                for half in 0..2 {
+                    // half 0 = evens (16), half 1 = odds (16)
+                    for part in 0..2 {
+                        // part 0 = first 8, part 1 = last 8
+                        for j in 0..8 {
+                            let src = b * 32 + half * 16 + part * 8 + j;
+                            let v0 = self.xq[t0 * k + src];
+                            let v1 = if t1 < t { self.xq[t1 * k + src] } else { 0 };
+                            let o = half * 32 + part * 16;
+                            dst[o + j] = v0;
+                            dst[o + 8 + j] = v1;
                         }
                     }
                 }
             }
         }
     }
+    pub fn view(&self) -> QActView<'_> {
+        QActView { t: self.t, k: self.k, xq: &self.xq, xs: &self.xs, gsum: &self.gsum, xq2: &self.xq2, gsum2: &self.gsum2 }
+    }
+}
+
+impl<'a> QActView<'a> {
+    /// Tokens [tok0, tok0+t) of this view; tok0 must be even.
+    pub fn sub(&self, tok0: usize, t: usize) -> QActView<'a> {
+        let g = self.k / GS;
+        let p0 = tok0 / 2;
+        let pairs = t.div_ceil(2);
+        QActView {
+            t,
+            k: self.k,
+            xq: &self.xq[tok0 * self.k..(tok0 + t) * self.k],
+            xs: &self.xs[tok0..tok0 + t],
+            gsum: &self.gsum[tok0 * g..(tok0 + t) * g],
+            xq2: &self.xq2[p0 * self.k * 2..(p0 + pairs) * self.k * 2],
+            gsum2: &self.gsum2[p0 * g * 4..(p0 + pairs) * g * 4],
+        }
+    }
 }
 
 pub const MAX_T: usize = 256;
 
+/// Long passes run in 16-token tiles: the activation layout then stays in L2
+/// cache instead of being re-read from memory for every weight row.
+const TILE_T: usize = 16;
+
 /// y[t][n] = W · x[t]   (out is [t][n], overwritten)
 pub fn matmul(pool: &Pool, w: &Q4, a: &QAct, out: &mut [f32]) {
+    matmul_view(pool, w, &a.view(), out)
+}
+
+fn matmul_view(pool: &Pool, w: &Q4, a: &QActView, out: &mut [f32]) {
     assert_eq!(a.k, w.k, "k mismatch");
     assert!(a.t <= MAX_T);
     assert_eq!(out.len(), a.t * w.n);
+    if a.t > TILE_T {
+        let mut tok0 = 0;
+        while tok0 < a.t {
+            let t = TILE_T.min(a.t - tok0);
+            matmul_view(pool, w, &a.sub(tok0, t), &mut out[tok0 * w.n..(tok0 + t) * w.n]);
+            tok0 += t;
+        }
+        return;
+    }
     let rows_per_task = if a.t == 1 { 32 } else { 16 };
     // the Adreno GPU takes the tail rows (if enabled), the big cores the rest
     let gpu = crate::gpu::split(w, a);
@@ -150,7 +235,7 @@ pub fn matmul(pool: &Pool, w: &Q4, a: &QAct, out: &mut [f32]) {
         let r0 = task * rows_per_task;
         let r1 = (r0 + rows_per_task).min(n_cpu);
         let o = outp;
-        unsafe { kernel_rows(w, a, r0, r1, o.0) };
+        unsafe { kernel_rows(w, a, r0, r1, o.0) }
     });
     if let Some((_, finish)) = gpu {
         finish(out);
@@ -179,7 +264,7 @@ fn use_i8mm() -> bool {
     })
 }
 
-unsafe fn kernel_rows(w: &Q4, a: &QAct, r0: usize, r1: usize, out: *mut f32) {
+unsafe fn kernel_rows(w: &Q4, a: &QActView, r0: usize, r1: usize, out: *mut f32) {
     let tab = f16_table();
     let g = w.k / GS;
     let t = a.t;
@@ -239,7 +324,7 @@ unsafe fn kernel_rows(w: &Q4, a: &QAct, r0: usize, r1: usize, out: *mut f32) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn group_dot(cg: *const u8, a: &QAct, gi: usize, s: f32, o: f32, acc: &mut [f32]) {
+unsafe fn group_dot(cg: *const u8, a: &QActView, gi: usize, s: f32, o: f32, acc: &mut [f32]) {
     use std::arch::aarch64::*;
     let mask = vdupq_n_u8(15);
     // 128 bytes of codes = 256 weights = 8 blocks of 32
@@ -282,7 +367,7 @@ unsafe fn group_dot(cg: *const u8, a: &QAct, gi: usize, s: f32, o: f32, acc: &mu
 unsafe fn group_mmla(
     c0: *const u8,
     c1: *const u8,
-    a: &QAct,
+    a: &QActView,
     gi: usize,
     sv: std::arch::aarch64::float32x4_t,
     ov: std::arch::aarch64::float32x4_t,
@@ -358,7 +443,7 @@ unsafe fn sdot(
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn group_dot(cg: *const u8, a: &QAct, gi: usize, s: f32, o: f32, acc: &mut [f32]) {
+unsafe fn group_dot(cg: *const u8, a: &QActView, gi: usize, s: f32, o: f32, acc: &mut [f32]) {
     let k = a.k;
     let gcount = k / GS;
     for ti in 0..acc.len() {
@@ -403,7 +488,7 @@ mod tests {
     use crate::num::f32_to_f16;
     #[test]
     fn kernel_matches_reference() {
-        for &(n, k, t) in &[(37usize, 512usize, 3usize), (36, 768, 2), (35, 256, 1), (40, 512, 5), (33, 256, 16)] {
+        for &(n, k, t) in &[(37usize, 512usize, 3usize), (36, 768, 2), (35, 256, 1), (40, 512, 5), (33, 256, 16), (37, 512, 37), (34, 768, 33)] {
         let mut seed = 12345u64;
         let mut rnd = || {
             seed ^= seed << 13;

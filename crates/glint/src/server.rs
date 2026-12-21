@@ -274,7 +274,14 @@ fn run_tune(st: Arc<State>) {
             return;
         }
     };
+    // apply what can change live (threads, GPU) so the timed reply uses the new settings
+    let fresh = glint_core::diag::Tune::load(&st.opts.model).unwrap_or_default();
     if let Some(engine) = guard.as_mut() {
+        if engine.model.pool.threads() != fresh.threads {
+            engine.model.set_threads(fresh.threads);
+            log(&format!("switched to {} compute threads", fresh.threads));
+        }
+        glint_core::gpu::enable(fresh.gpu_share);
         log("timing a short reply");
         let msgs = vec![Message { role: "user".into(), content: "List the planets of the solar system, one per line.".into(), ..Default::default() }];
         let mut sampler = st.opts.sampler.clone();
@@ -292,11 +299,28 @@ fn run_tune(st: Arc<State>) {
             "storage_wait_pct": if s.gen_secs > 0.0 { (s.io_wait_secs / s.gen_secs * 100.0).round() } else { 0.0 },
             "drafting_pct": if s.gen_secs > 0.0 { (s.draft_secs / s.gen_secs * 100.0).round() } else { 0.0 },
             "prefill_s": (s.prefill_secs * 10.0).round() / 10.0,
+            "prompt_tokens": s.prompt_tokens.saturating_sub(s.reused_tokens),
+            "prefill_tok_s": if s.prefill_secs > 0.0 { (s.prompt_tokens.saturating_sub(s.reused_tokens) as f64 / s.prefill_secs * 10.0).round() / 10.0 } else { 0.0 },
+            "fwd_s": (s.fwd_secs * 100.0).round() / 100.0,
+            "io_wait_s": (s.io_wait_secs * 100.0).round() / 100.0,
+            "draft_s": (s.draft_secs * 100.0).round() / 100.0,
             "drafted": s.drafted, "accepted": s.accepted,
+        });
+    }
+    if let Some(engine) = guard.as_ref() {
+        let p = &engine.model.store.plan;
+        rep["plan"] = json!({
+            "layers_in_ram": p.pinned_count(), "layers_total": p.pinned.len(),
+            "streamed_gb": p.streamed_bytes_per_pass() as f64 / 1e9, "ring": p.ring,
+            "lm_head_pinned": p.lm_head_pinned, "budget_gb": p.budget as f64 / 1e9
         });
     }
     drop(guard);
     let text = glint_core::diag::text_report(&rep);
-    st.status.lock().unwrap()["tune"] = json!({"state": "done", "report": rep, "text": text,
-        "note": "New settings apply when the engine restarts."});
+    let mut stt = st.status.lock().unwrap();
+    if let Some(p) = stt["plan"].as_object_mut() {
+        p.insert("threads".into(), json!(fresh.threads));
+    }
+    stt["tune"] = json!({"state": "done", "report": rep, "text": text,
+        "note": "Threads and GPU are active now. Restart the engine to apply a new RAM budget."});
 }
