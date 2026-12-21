@@ -88,6 +88,7 @@ impl Pool {
 }
 
 fn worker(s: Arc<Shared>) {
+    crate::cpu::pin_current_to_big();
     let mut seen = 0u64;
     loop {
         let mut spins = 0u32;
