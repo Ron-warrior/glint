@@ -1,0 +1,79 @@
+name: publish
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.3.0
+        required: true
+      asset_name:
+        description: File name of the APK in the release
+        required: true
+      release_id:
+        description: Release ID that gets the APK
+        required: true
+      apk_url:
+        description: Temporary download URL of the locally built APK
+        required: true
+      apk_sha256:
+        description: Expected SHA-256 of the APK
+        required: true
+      source_url:
+        description: Temporary download URL of a source tarball to commit to main
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Sync source and tag
+        if: inputs.source_url != ''
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          curl -fsSL --retry 3 --retry-delay 5 "$SOURCE_URL" -o /tmp/source.tar.gz
+          tar -xzf /tmp/source.tar.gz -C /tmp/src
+          cp -a /tmp/src/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Glint ${TAG}"
+            git push origin HEAD:main
+          fi
+          git tag -f "$TAG" HEAD
+          git push -f origin "refs/tags/${TAG}"
+      - name: Download and check the APK
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fsSL --retry 5 --retry-delay 10 "$APK_URL" -o "dist/${ASSET_NAME}"
+          echo "${APK_SHA256}  dist/${ASSET_NAME}" | sha256sum -c -
+          ls -l "dist/${ASSET_NAME}"
+      - name: Upload the APK to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@dist/${ASSET_NAME}" \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}" \
+            | python3 -c "import json,sys; a=json.load(sys.stdin); print(a.get('name'), a.get('size'), a.get('digest'), a.get('browser_download_url'))"
