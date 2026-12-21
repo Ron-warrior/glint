@@ -67,6 +67,25 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                     Chip("Auto") { gb = 0f; Prefs.setBudget(ctx, 0f); EngineService.restart(ctx) }
                 }
             }
+            Panel("Speed (last reply)", Modifier.fillMaxWidth()) {
+                if (s.hasLast) {
+                    Big("%.2f tok/s".format(s.lastTokS))
+                    Spacer(Modifier.height(6.dp))
+                    Small("%.1f tokens per weight pass · %.1f s per pass".format(s.lastPerPass, s.lastPassSecs))
+                    Small("%.0f%% waiting on storage · %.0f%% drafting".format(s.lastIoShare * 100, s.lastDraftShare * 100))
+                    Small(if (s.drafter) "DFlash-2 drafter on" else "Drafter off: download it from the chat for a big speedup")
+                } else Small("Appears after your next reply.")
+                if (s.cpu.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Small("${s.threads} compute threads · ${s.cpu}") }
+            }
+            Panel("Screen", Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Big("Keep screen on")
+                        Small("Stops your phone dimming and locking while Glint is open.")
+                    }
+                    Switch(checked = vm.keepScreenOn, onCheckedChange = { vm.setKeepScreen(it) })
+                }
+            }
             Panel("Privacy", Modifier.fillMaxWidth()) {
                 Small("Every token is computed on this phone. The engine only listens on 127.0.0.1 and never connects to the internet.")
             }

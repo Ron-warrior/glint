@@ -30,6 +30,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             GlintTheme {
                 val vm: ChatViewModel = viewModel()
+                // keep the screen awake while Glint is open (answers can take a while)
+                val view = androidx.compose.ui.platform.LocalView.current
+                DisposableEffect(vm.keepScreenOn) {
+                    view.keepScreenOn = vm.keepScreenOn
+                    onDispose { view.keepScreenOn = false }
+                }
                 var home by remember { mutableStateOf(false) }
                 BackHandler(enabled = home) { home = false }
                 when {
