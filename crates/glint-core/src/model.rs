@@ -42,6 +42,9 @@ pub enum LayerCache {
 
 pub struct KvCache {
     pub len: usize,
+    /// highest position count written since the cache was last consistent;
+    /// used to know whether the sliding-window ring still holds what a rewind needs
+    pub hi: usize,
     pub layers: Vec<LayerCache>,
     pub max_ctx: usize,
 }
@@ -66,7 +69,15 @@ impl KvCache {
                 }
             })
             .collect();
-        KvCache { len: 0, layers, max_ctx }
+        KvCache { len: 0, hi: 0, layers, max_ctx }
+    }
+    /// Whether rewinding to `len` keeps every sliding-window entry it needs.
+    pub fn can_rewind_to(&self, len: usize) -> bool {
+        len >= self.len || self.hi.saturating_sub(len) <= MAX_T
+    }
+    pub fn clear(&mut self) {
+        self.truncate(0);
+        self.hi = 0;
     }
     /// Drop everything at positions >= len (speculative rollback / edits).
     pub fn truncate(&mut self, len: usize) {
@@ -85,6 +96,82 @@ impl KvCache {
             }
         }
         // SWA ring: positions beyond len are simply ignored / overwritten.
+    }
+    /// Serialise only the filled part of the cache (a parked chat on disk).
+    pub fn save(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        fn u16s(w: &mut dyn std::io::Write, v: &[u16]) -> std::io::Result<()> {
+            w.write_all(&(v.len() as u64).to_le_bytes())?;
+            w.write_all(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) })
+        }
+        fn u8s(w: &mut dyn std::io::Write, v: &[u8]) -> std::io::Result<()> {
+            w.write_all(&(v.len() as u64).to_le_bytes())?;
+            w.write_all(v)
+        }
+        let len = self.len;
+        w.write_all(&(len as u64).to_le_bytes())?;
+        w.write_all(&(self.hi.max(len) as u64).to_le_bytes())?;
+        for l in &self.layers {
+            match l {
+                LayerCache::Swa(s) => {
+                    let stride = s.k.len() / s.cap;
+                    let slots = if self.hi.max(len) <= s.cap { len } else { s.cap };
+                    u16s(w, &s.k[..slots * stride])?;
+                    u16s(w, &s.v[..slots * stride])?;
+                }
+                LayerCache::Global(g) => {
+                    let st = g.k.len() / self.max_ctx;
+                    let ss = g.ks.len() / self.max_ctx;
+                    u8s(w, &g.k[..len * st])?;
+                    u8s(w, &g.v[..len * st])?;
+                    u16s(w, &g.ks[..len * ss])?;
+                    u16s(w, &g.vs[..len * ss])?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn load(&mut self, r: &mut impl std::io::Read) -> std::io::Result<()> {
+        fn n(r: &mut dyn std::io::Read) -> std::io::Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b) as usize)
+        }
+        fn u16s(r: &mut dyn std::io::Read, v: &mut [u16]) -> std::io::Result<()> {
+            let len = n(r)?;
+            if len > v.len() {
+                return Err(std::io::Error::other("session larger than cache"));
+            }
+            r.read_exact(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, len * 2) })
+        }
+        fn u8s(r: &mut dyn std::io::Read, v: &mut [u8]) -> std::io::Result<()> {
+            let len = n(r)?;
+            if len > v.len() {
+                return Err(std::io::Error::other("session larger than cache"));
+            }
+            r.read_exact(&mut v[..len])
+        }
+        let len = n(r)?;
+        let hi = n(r)?;
+        if len > self.max_ctx {
+            return Err(std::io::Error::other("session longer than context"));
+        }
+        for l in &mut self.layers {
+            match l {
+                LayerCache::Swa(s) => {
+                    u16s(r, &mut s.k)?;
+                    u16s(r, &mut s.v)?;
+                }
+                LayerCache::Global(g) => {
+                    u8s(r, &mut g.k)?;
+                    u8s(r, &mut g.v)?;
+                    u16s(r, &mut g.ks)?;
+                    u16s(r, &mut g.vs)?;
+                }
+            }
+        }
+        self.len = len;
+        self.hi = hi;
+        Ok(())
     }
     pub fn bytes(&self) -> usize {
         self.layers
@@ -156,12 +243,19 @@ pub struct Model {
     pub store: Store,
     pub pool: Pool,
     inv_freq: Vec<f32>,
+    /// decoder layers whose outputs are exported (DFlash drafter context features)
+    pub taps: Vec<usize>,
+    /// nanoseconds spent in forward passes (compute + waiting on flash)
+    pub fwd_ns: std::sync::atomic::AtomicU64,
+    pub passes: std::sync::atomic::AtomicU64,
 }
 
 pub struct Forward {
     /// logits for each requested position, row-major [n][vocab]
     pub logits: Vec<f32>,
     pub n: usize,
+    /// tapped layer outputs for every input token, [t][taps.len() * hidden]
+    pub taps: Vec<f32>,
 }
 
 impl Model {
@@ -170,7 +264,7 @@ impl Model {
         let hd = cfg.head_dim;
         let theta = cfg.rope_theta.iter().cloned().find(|t| *t > 0.0).unwrap_or(500000.0);
         let inv_freq = (0..hd / 2).map(|i| (1.0 / (theta as f64).powf((2 * i) as f64 / hd as f64)) as f32).collect();
-        Model { cfg, store, pool: Pool::new(threads), inv_freq }
+        Model { cfg, store, pool: Pool::new(threads), inv_freq, taps: Vec::new(), fwd_ns: Default::default(), passes: Default::default() }
     }
 
     /// Run `tokens` at positions kv.len.. ; returns logits for the last
@@ -184,6 +278,9 @@ impl Model {
         let kvd = nkv * hd;
         let pos0 = kv.len;
         assert!(pos0 + t <= kv.max_ctx, "context full");
+        let t_start = std::time::Instant::now();
+        let nt = self.taps.len();
+        let mut taps = vec![0f32; if nt > 0 { t * nt * d } else { 0 }];
 
         // embeddings (weight-less RMSNorm)
         let emb = self.store.embed();
@@ -266,6 +363,11 @@ impl Model {
             for i in 0..t * d {
                 x[i] += h[i];
             }
+            if let Some(ti) = self.taps.iter().position(|&x| x == l) {
+                for i in 0..t {
+                    taps[(i * nt + ti) * d..(i * nt + ti + 1) * d].copy_from_slice(&x[i * d..(i + 1) * d]);
+                }
+            }
             if std::env::var_os("GLINT_DEBUG").is_some() {
                 let m: f64 = x.iter().map(|v| v.abs() as f64).sum::<f64>() / x.len() as f64;
                 let per: Vec<String> = (0..t).map(|i| format!("{:.4}", x[i * d..(i + 1) * d].iter().map(|v| v.abs() as f64).sum::<f64>() / d as f64)).collect();
@@ -273,10 +375,12 @@ impl Model {
             }
         }
         kv.len = pos0 + t;
+        kv.hi = kv.hi.max(kv.len);
 
         let want = want.min(t);
         if want == 0 {
-            return Forward { logits: Vec::new(), n: 0 };
+            self.account(t_start);
+            return Forward { logits: Vec::new(), n: 0, taps };
         }
         let mut fin = x[(t - want) * d..].to_vec();
         for i in 0..want {
@@ -292,7 +396,19 @@ impl Model {
         matmul(&self.pool, &head, &qa, &mut logits);
         let (m, cap) = (c.output_multiplier, c.softcap);
         logits.iter_mut().for_each(|z| *z = cap * ((*z * m) / cap).tanh());
-        Forward { logits, n: want }
+        self.account(t_start);
+        Forward { logits, n: want, taps }
+    }
+
+    fn account(&self, t0: std::time::Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.fwd_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        self.passes.fetch_add(1, Relaxed);
+    }
+
+    /// Raw (un-normalised) token embedding — the DFlash drafter's input.
+    pub fn embed_raw(&self, tok: u32, out: &mut [f32]) {
+        self.store.embed().row_f32(tok as usize, out);
     }
 
     fn rope(&self, s: &mut [f32], pos: f32) {
@@ -432,5 +548,44 @@ fn load_kv(lc: &LayerCache, p: usize, kh: usize, kvd: usize, hd: usize, key: boo
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod kv_tests {
+    use super::*;
+    #[test]
+    fn session_roundtrip() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../weights/int4/config.json");
+        let Ok(b) = std::fs::read(&p) else { return };
+        let cfg = Config::from_hf(&serde_json::from_slice(&b).unwrap()).unwrap();
+        let mut a = KvCache::new(&cfg, 4096);
+        for (i, l) in a.layers.iter_mut().enumerate() {
+            match l {
+                LayerCache::Swa(s) => s.k.iter_mut().enumerate().for_each(|(j, x)| *x = (i * 7 + j) as u16),
+                LayerCache::Global(g) => g.k.iter_mut().enumerate().for_each(|(j, x)| *x = (i + j) as u8),
+            }
+        }
+        a.len = 300;
+        a.hi = 300;
+        let mut buf = Vec::new();
+        a.save(&mut buf).unwrap();
+        let mut c = KvCache::new(&cfg, 4096);
+        c.load(&mut buf.as_slice()).unwrap();
+        assert_eq!(c.len, 300);
+        for (x, y) in a.layers.iter().zip(&c.layers) {
+            match (x, y) {
+                (LayerCache::Swa(s), LayerCache::Swa(t)) => {
+                    let st = s.k.len() / s.cap;
+                    assert_eq!(&s.k[..300 * st], &t.k[..300 * st]);
+                }
+                (LayerCache::Global(g), LayerCache::Global(h)) => {
+                    let st = g.k.len() / 4096;
+                    assert_eq!(&g.k[..300 * st], &h.k[..300 * st]);
+                }
+                _ => panic!(),
+            }
+        }
+        assert!(buf.len() < 40 << 20, "saved {} bytes", buf.len());
     }
 }
