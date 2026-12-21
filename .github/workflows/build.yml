@@ -36,6 +36,11 @@ jobs:
       - name: APK
         working-directory: android
         run: gradle assembleRelease
+      - name: Check APK signature
+        working-directory: android
+        run: |
+          BT=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: glint
