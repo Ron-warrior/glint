@@ -60,6 +60,27 @@ ADB alternative: `adb push glimmer-1.5-30b.glint tokenizer.json /sdcard/Android/
 Build: GitHub Actions (`.github/workflows/build.yml`) produces the APK and the static
 arm64 engine. Locally: `cargo build --release --target aarch64-unknown-linux-musl`.
 
+## Poco F6 tuning (v3)
+
+- **Speed test** (Home → Speed test, or `glint tune <model>`): measures flash reads
+  (direct vs buffered, 4–16 lanes, 1–8 MB chunks), compute threads on the X4/A720/A520
+  cores, and the Adreno 735 GPU, then writes `glint-tune.json` next to the model. It also
+  times a short reply (tokens per pass, % waiting on storage, % drafting) and gives a
+  copyable report.
+- **Adreno GPU** (`gpu.rs`): OpenCL loaded at runtime. With the GPU on, weights live in
+  fine-grained shared memory and each multi-token matmul is split by rows between the GPU
+  and the big cores. The kernel is bit-exact with the CPU path (verified 0.0 error). It is
+  only enabled when the speed test shows it makes a pass faster.
+- **HyperOS**: setup panel for battery No restrictions, Autostart, Game Turbo and
+  Performance mode. It warns when Memory extension (swap on flash) is on and when the
+  engine's own memory was swapped out, in which case the speed test lowers the RAM budget.
+  It also shows thermal status and headroom.
+- **NPU**: the 8s Gen 3 has a Hexagon v73. Qualcomm's toolkit can't represent Meta's fp16
+  group offsets exactly, and HyperOS blocks unsigned NPU code from apps. The speed test
+  reports whether the NPU is reachable, but it isn't used.
+- The engine now ships as an Android (bionic) binary so it can load the vendor GPU driver.
+  The static musl build remains for Termux/adb.
+
 ## App
 
 Saved chats (drawer), long-press a message to edit/copy (or regenerate a reply), thinking

@@ -44,6 +44,7 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                     Small(if (s.state == "ready") "glint · 127.0.0.1:${EngineService.PORT}" else s.message.take(60))
                 }
             }
+            SpeedTestPanel(vm)
             Panel("Memory plan", Modifier.fillMaxWidth()) {
                 if (s.layersTotal > 0) {
                     Big("${s.layersInRam} of ${s.layersTotal} layers in RAM")
@@ -76,7 +77,10 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                     Small(if (s.drafter) "DFlash-2 drafter on" else "Drafter off: download it from the chat for a big speedup")
                 } else Small("Appears after your next reply.")
                 if (s.cpu.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Small("${s.threads} compute threads · ${s.cpu}") }
+                Small(if (s.gpuShare > 0) "Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100) else "GPU not in use (the speed test turns it on if it helps)")
+                if (s.availableGb > 0) Small("%.1f GB RAM free".format(s.availableGb))
             }
+            PhoneSetupPanel(vm)
             Panel("Screen", Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

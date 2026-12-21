@@ -72,7 +72,7 @@ pub fn serve(o: Opts) {
         let Ok(c) = conn else { continue };
         let st = st.clone();
         std::thread::spawn(move || {
-            let _ = handle(c, &st);
+            let _ = handle(c, st);
         });
     }
 }
@@ -86,7 +86,8 @@ fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
     )
 }
 
-fn handle(mut c: TcpStream, st: &State) -> std::io::Result<()> {
+fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
+    let st: &State = &sta;
     let mut r = BufReader::new(c.try_clone()?);
     let mut line = String::new();
     r.read_line(&mut line)?;
@@ -112,8 +113,26 @@ fn handle(mut c: TcpStream, st: &State) -> std::io::Result<()> {
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => write!(c, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST\r\nConnection: close\r\n\r\n"),
         ("GET", "/v1/status") | ("GET", "/status") => {
-            let s = st.status.lock().unwrap().clone();
+            let mut s = st.status.lock().unwrap().clone();
+            let m = glint_core::diag::memory();
+            s["live"] = json!({
+                "available_gb": m["available_gb"], "engine_swapped_gb": m["engine_swapped_gb"],
+                "flash_swap_gb": m["flash_swap_gb"], "gpu_share": glint_core::gpu::share(),
+            });
             respond(&mut c, 200, &s)
+        }
+        ("GET", "/v1/diag") => respond(&mut c, 200, &glint_core::diag::system()),
+        ("POST", "/v1/tune") => {
+            {
+                let mut s = st.status.lock().unwrap();
+                if s["tune"]["state"] == "running" {
+                    return respond(&mut c, 409, &json!({"error": "already running"}));
+                }
+                s["tune"] = json!({"state": "running", "log": []});
+            }
+            let sta2 = sta.clone();
+            std::thread::spawn(move || run_tune(sta2));
+            respond(&mut c, 202, &json!({"ok": true}))
         }
         ("GET", "/v1/models") => respond(&mut c, 200, &json!({"object":"list","data":[{"id":"glimmer_1_5","object":"model","owned_by":"meta"}]})),
         ("POST", "/v1/forget") => {
@@ -233,4 +252,51 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
             "usage": usage
         }))
     }
+}
+
+/// The app's "Speed test": tune flash/cores/GPU, then time a short reply.
+fn run_tune(st: Arc<State>) {
+    let log = |m: &str| {
+        eprintln!("[tune] {m}");
+        let mut s = st.status.lock().unwrap();
+        if let Some(a) = s["tune"]["log"].as_array_mut() {
+            a.push(json!(m));
+        }
+        s["tune"]["message"] = json!(m);
+    };
+    let mut guard = st.engine.lock().unwrap();
+    let prev = glint_core::diag::Tune::load(&st.opts.model).unwrap_or_default();
+    let budget_gb = st.opts.budget as f64 / 1e9;
+    let mut rep = match glint_core::diag::tune(&st.opts.model, &prev, budget_gb, log) {
+        Ok(r) => r.report,
+        Err(e) => {
+            st.status.lock().unwrap()["tune"] = json!({"state": "error", "message": e});
+            return;
+        }
+    };
+    if let Some(engine) = guard.as_mut() {
+        log("timing a short reply");
+        let msgs = vec![Message { role: "user".into(), content: "List the planets of the solar system, one per line.".into(), ..Default::default() }];
+        let mut sampler = st.opts.sampler.clone();
+        sampler.temperature = 0.0;
+        let params = GenParams { max_new: 48, sampler };
+        let cancel = AtomicBool::new(false);
+        engine.switch_session("__speedtest");
+        let s = engine.chat(&msgs, &chat_options("off"), &params, &cancel, &mut |_, _| {}, &mut |_, _| true);
+        engine.forget_session("__speedtest");
+        let passes = s.passes.max(1) as f64;
+        rep["generate"] = json!({
+            "tok_s": (s.tok_per_sec() * 100.0).round() / 100.0, "tokens": s.gen_tokens, "passes": s.passes,
+            "tokens_per_pass": (s.gen_tokens as f64 / passes * 100.0).round() / 100.0,
+            "s_per_pass": (s.gen_secs / passes * 100.0).round() / 100.0,
+            "storage_wait_pct": if s.gen_secs > 0.0 { (s.io_wait_secs / s.gen_secs * 100.0).round() } else { 0.0 },
+            "drafting_pct": if s.gen_secs > 0.0 { (s.draft_secs / s.gen_secs * 100.0).round() } else { 0.0 },
+            "prefill_s": (s.prefill_secs * 10.0).round() / 10.0,
+            "drafted": s.drafted, "accepted": s.accepted,
+        });
+    }
+    drop(guard);
+    let text = glint_core::diag::text_report(&rep);
+    st.status.lock().unwrap()["tune"] = json!({"state": "done", "report": rep, "text": text,
+        "note": "New settings apply when the engine restarts."});
 }

@@ -30,6 +30,7 @@ OPTIONS:
   --draft <N>           max speculative tokens per pass (default 15, 0 = off)
   --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
   --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
+  --gpu <share|off>     share of each multi-token matmul on the GPU (default: from glint-tune.json)
   --temp/--top-k/--top-p  sampling (defaults 1.0 / 64 / 0.95)
 ";
 
@@ -47,6 +48,8 @@ pub struct Opts {
     pub host: String,
     pub drafter: Option<PathBuf>,
     pub sessions: Option<PathBuf>,
+    /// GPU share of each matmul (0 = off); from glint-tune.json unless --gpu is given
+    pub gpu: f32,
 }
 
 fn parse(args: &[String]) -> Opts {
@@ -65,6 +68,7 @@ fn parse(args: &[String]) -> Opts {
         host: "127.0.0.1".into(),
         drafter: None,
         sessions: None,
+        gpu: 0.0,
     };
     let dir = o.model.parent().unwrap_or(Path::new(".")).to_path_buf();
     if dir.join("assistant/model.safetensors").exists() {
@@ -72,6 +76,15 @@ fn parse(args: &[String]) -> Opts {
     }
     o.sessions = Some(dir.join("sessions"));
     o.threads = glint_core::cpu::default_threads();
+    // settings measured on this phone by `glint tune` / the app's speed test
+    if let Some(t) = glint_core::diag::Tune::load(&o.model) {
+        t.apply_io();
+        o.threads = t.threads.max(1);
+        o.gpu = t.gpu_share;
+        if let Some(b) = t.budget_gb {
+            o.budget = (b * 1e9) as u64;
+        }
+    }
     let mut i = 1;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -91,6 +104,7 @@ fn parse(args: &[String]) -> Opts {
             "--host" => o.host = v,
             "--drafter" => o.drafter = if v == "none" { None } else { Some(v.into()) },
             "--sessions" => o.sessions = Some(v.into()),
+            "--gpu" => o.gpu = if v == "off" { 0.0 } else { v.parse().unwrap() },
             x => {
                 eprintln!("unknown option {x}\n{USAGE}");
                 std::process::exit(2);
@@ -105,6 +119,11 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
     let tok = Tokenizer::from_file(&o.tokenizer)?;
     log("tokenizer ready");
     log(&format!("cpu: {}, {} compute threads", glint_core::cpu::describe(), o.threads));
+    if o.gpu > 0.0 && glint_core::gpu::enable(o.gpu) {
+        log(&format!("GPU on: {} takes {:.0}% of each verify matmul", glint_core::gpu::describe(), o.gpu * 100.0));
+    } else {
+        log(&format!("GPU off ({})", glint_core::gpu::describe()));
+    }
     let mut budget = o.budget;
     let drafter = match &o.drafter {
         Some(d) if o.draft > 0 => {
@@ -226,6 +245,24 @@ fn main() {
                 }
                 let macs = (bytes as f64 * 2.0 / 1.03) * t as f64;
                 println!("T={t:3}: {:.1} ms/layer  -> x52 = {:.2} s/pass  ({:.1} GB/s weights, {:.0} GMAC/s)", best * 1e3, best * 52.0, bytes as f64 / best / 1e9, macs / best / 1e9);
+            }
+        }
+        "tune" => {
+            // glint tune <model.glint> : measure flash/cores/GPU and write glint-tune.json
+            let model = PathBuf::from(&rest[0]);
+            let prev = glint_core::diag::Tune::load(&model).unwrap_or_default();
+            match glint_core::diag::tune(&model, &prev, 0.0, |m| eprintln!("[tune] {m}")) {
+                Ok(r) => println!("{}", glint_core::diag::text_report(&r.report)),
+                Err(e) => eprintln!("tune failed: {e}"),
+            }
+        }
+        "diag" => println!("{}", serde_json::to_string_pretty(&glint_core::diag::system()).unwrap()),
+        "gputest" => {
+            let t: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(16);
+            let share: f32 = rest.get(1).and_then(|x| x.parse().ok()).unwrap_or(0.3);
+            match glint_core::diag::gpu_selftest(glint_core::cpu::default_threads(), share, t) {
+                Ok((e, c, g)) => println!("{}\nmax rel error {e:.3e} | layer cpu {:.1} ms, cpu+gpu({share}) {:.1} ms | gpu launches {}", glint_core::gpu::describe(), c * 1e3, g * 1e3, glint_core::gpu::LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)),
+                Err(e) => println!("GPU {e}"),
             }
         }
         "tokenize" => {

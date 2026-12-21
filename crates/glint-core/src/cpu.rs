@@ -58,6 +58,15 @@ pub fn pin_current_to_big() {
         pin(&topology().big);
     }
 }
+pub fn pin_current_to_all() {
+    if std::env::var_os("GLINT_NO_PIN").is_none() {
+        let t = topology();
+        let mut all: Vec<usize> = t.big.iter().chain(t.little.iter()).copied().collect();
+        all.sort();
+        all.dedup();
+        pin(&all);
+    }
+}
 pub fn pin_current_to_little() {
     if std::env::var_os("GLINT_NO_PIN").is_none() {
         pin(&topology().little);
