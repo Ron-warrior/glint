@@ -1,0 +1,30 @@
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag that gets the built APK
+        required: true
+        default: v0.2.0
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Attach the built APK to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')
+          run=$(gh run list --workflow build.yml --commit "$sha" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$run"
+          gh run download "$run" --name glint --dir dist
+          cp dist/android/app/build/outputs/apk/release/app-release.apk "glint-${version}-release.apk"
+          sha256sum "glint-${version}-release.apk"
+          gh release upload "$TAG" "glint-${version}-release.apk" --clobber
