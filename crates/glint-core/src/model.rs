@@ -1,0 +1,436 @@
+//! Muse Glimmer 1.5 text decoder, written from the reference definition:
+//!
+//!  x = rmsnorm(embed[tok])                                   (weight-less)
+//!  per layer (52):  3 x sliding-window(2048)+RoPE : 1 x global NoPE
+//!    h  = crms(x, in);  q,k,v,g = W·int8(h)
+//!    q  = rms(q)*3.87;  k = rms(k);  rope (SWA only);  GQA 32q / 2kv, scale 1/sqrt(128)
+//!    a  = attn * sigmoid(g);  x += crms(Wo·int8(a), post_attn)        (eps 1e-8)
+//!    h  = crms(x, pre_ff);  x += crms(Wd·int8(silu(Wg·h) * Wu·h), post_ff)
+//!  logits = 20*tanh( (lm_head·int8(rms(x)*w)) * 0.196 / 20 )
+//!
+//!  crms = centred RMSNorm  x*rsqrt(ms+eps)*(1+w)
+//!  KV: SWA layers bf16 ring; global layers fractional-Q4 gs32 (as trained).
+
+use crate::config::Config;
+use crate::num::{bf16_to_f32, f16_table, f32_to_bf16, f32_to_f16, fp16_round};
+use crate::pool::Pool;
+use crate::q4::{matmul, QAct, MAX_T};
+use crate::store::{LayerW, Store};
+
+// ---------------------------------------------------------------- KV cache
+
+pub struct SwaCache {
+    cap: usize,
+    k: Vec<u16>, // [cap][kvh][hd] bf16
+    v: Vec<u16>,
+}
+
+/// 4-bit fractional KV entry for one (token, kv_head): hd/32 groups.
+pub struct GlobalCache {
+    hd: usize,
+    kvh: usize,
+    k: Vec<u8>, // per (tok, head): hd/2 code bytes
+    v: Vec<u8>,
+    ks: Vec<u16>, // per (tok, head, group): scale, offset pairs
+    vs: Vec<u16>,
+}
+
+pub enum LayerCache {
+    Swa(SwaCache),
+    Global(GlobalCache),
+}
+
+pub struct KvCache {
+    pub len: usize,
+    pub layers: Vec<LayerCache>,
+    pub max_ctx: usize,
+}
+
+impl KvCache {
+    pub fn new(c: &Config, max_ctx: usize) -> KvCache {
+        let kvd = c.kv_heads * c.head_dim;
+        let layers = (0..c.layers)
+            .map(|l| {
+                if c.sliding[l] {
+                    let cap = c.sliding_window + MAX_T;
+                    LayerCache::Swa(SwaCache { cap, k: vec![0; cap * kvd], v: vec![0; cap * kvd] })
+                } else {
+                    LayerCache::Global(GlobalCache {
+                        hd: c.head_dim,
+                        kvh: c.kv_heads,
+                        k: Vec::new(),
+                        v: Vec::new(),
+                        ks: Vec::new(),
+                        vs: Vec::new(),
+                    })
+                }
+            })
+            .collect();
+        KvCache { len: 0, layers, max_ctx }
+    }
+    /// Drop everything at positions >= len (speculative rollback / edits).
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        self.len = len;
+        for l in &mut self.layers {
+            if let LayerCache::Global(g) = l {
+                let per = g.kvh * g.hd / 2;
+                let pg = g.kvh * (g.hd / 32) * 2;
+                g.k.truncate(len * per);
+                g.v.truncate(len * per);
+                g.ks.truncate(len * pg);
+                g.vs.truncate(len * pg);
+            }
+        }
+        // SWA ring: positions beyond len are simply ignored / overwritten.
+    }
+    pub fn bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerCache::Swa(s) => (s.k.len() + s.v.len()) * 2,
+                LayerCache::Global(g) => g.k.len() + g.v.len() + (g.ks.len() + g.vs.len()) * 2,
+            })
+            .sum()
+    }
+}
+
+/// spec: span=hi-lo (or |hi|); scale=fp16(max(span/15,2^-24)); off=fp16(lo/scale);
+/// q=rtne(x/scale-off).clamp(0,15); x' = (q+off)*scale
+fn quant_q4_group(x: &[f32], codes: &mut [u8], so: &mut [u16]) {
+    let lo = x.iter().cloned().fold(f32::INFINITY, f32::min);
+    let hi = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let span = if hi - lo > 0.0 { hi - lo } else { hi.abs() };
+    let scale = fp16_round((span / 15.0).max(2f32.powi(-24)));
+    let off = fp16_round(lo / scale);
+    for j in 0..x.len() / 2 {
+        let a = (x[2 * j] / scale - off).round_ties_even().clamp(0.0, 15.0) as u8;
+        let b = (x[2 * j + 1] / scale - off).round_ties_even().clamp(0.0, 15.0) as u8;
+        codes[j] = a | (b << 4);
+    }
+    so[0] = f32_to_f16(scale);
+    so[1] = f32_to_f16(off);
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn rms_inplace(x: &mut [f32], eps: f32) {
+    let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let r = ((ms + eps as f64).powf(-0.5)) as f32;
+    x.iter_mut().for_each(|v| *v *= r);
+}
+
+fn crms(x: &[f32], w: *const u16, eps: f32, out: &mut [f32]) {
+    let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / x.len() as f64;
+    let r = (1.0 / (ms + eps as f64).sqrt()) as f32;
+    for i in 0..x.len() {
+        let wi = unsafe { bf16_to_f32(*w.add(i)) };
+        out[i] = x[i] * r * (1.0 + wi);
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[derive(Clone, Copy)]
+struct P<T>(*mut T);
+unsafe impl<T> Send for P<T> {}
+unsafe impl<T> Sync for P<T> {}
+impl<T> P<T> {
+    #[inline(always)]
+    fn get(&self) -> *mut T {
+        self.0
+    }
+}
+
+// ---------------------------------------------------------------- model
+
+pub struct Model {
+    pub cfg: Config,
+    pub store: Store,
+    pub pool: Pool,
+    inv_freq: Vec<f32>,
+}
+
+pub struct Forward {
+    /// logits for each requested position, row-major [n][vocab]
+    pub logits: Vec<f32>,
+    pub n: usize,
+}
+
+impl Model {
+    pub fn new(store: Store, threads: usize) -> Model {
+        let cfg = store.header.config.clone();
+        let hd = cfg.head_dim;
+        let theta = cfg.rope_theta.iter().cloned().find(|t| *t > 0.0).unwrap_or(500000.0);
+        let inv_freq = (0..hd / 2).map(|i| (1.0 / (theta as f64).powf((2 * i) as f64 / hd as f64)) as f32).collect();
+        Model { cfg, store, pool: Pool::new(threads), inv_freq }
+    }
+
+    /// Run `tokens` at positions kv.len.. ; returns logits for the last
+    /// `want` positions (want=0 -> none, e.g. prompt prefill chunks).
+    pub fn forward(&self, tokens: &[u32], kv: &mut KvCache, want: usize) -> Forward {
+        let c = &self.cfg;
+        let t = tokens.len();
+        assert!(t > 0 && t <= MAX_T);
+        let (d, hd, nh, nkv) = (c.hidden, c.head_dim, c.heads, c.kv_heads);
+        let qd = nh * hd;
+        let kvd = nkv * hd;
+        let pos0 = kv.len;
+        assert!(pos0 + t <= kv.max_ctx, "context full");
+
+        // embeddings (weight-less RMSNorm)
+        let emb = self.store.embed();
+        let mut x = vec![0f32; t * d];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let row = &mut x[i * d..(i + 1) * d];
+            emb.row_f32(tok as usize, row);
+            rms_inplace(row, c.rms_eps);
+        }
+
+        let mut h = vec![0f32; t * d];
+        let mut qa = QAct::new();
+        let mut q = vec![0f32; t * qd];
+        let mut k = vec![0f32; t * kvd];
+        let mut v = vec![0f32; t * kvd];
+        let mut g = vec![0f32; t * qd];
+        let mut att = vec![0f32; t * qd];
+        let mut o = vec![0f32; t * d];
+        let mut m1 = vec![0f32; t * c.inter];
+        let mut m2 = vec![0f32; t * c.inter];
+
+        for l in 0..c.layers {
+            let (_guard, w): (_, LayerW) = self.store.layer(l);
+            // --- attention
+            for i in 0..t {
+                crms(&x[i * d..(i + 1) * d], w.norms[0], c.rms_eps, &mut h[i * d..(i + 1) * d]);
+            }
+            qa.quantize(&h, t, d);
+            matmul(&self.pool, &w.q, &qa, &mut q);
+            matmul(&self.pool, &w.k, &qa, &mut k);
+            matmul(&self.pool, &w.v, &qa, &mut v);
+            matmul(&self.pool, &w.g, &qa, &mut g);
+            let rope = c.rope_theta[l] > 0.0;
+            for i in 0..t {
+                let pos = (pos0 + i) as f32;
+                for hh in 0..nh {
+                    let s = &mut q[i * qd + hh * hd..i * qd + (hh + 1) * hd];
+                    rms_inplace(s, c.rms_eps);
+                    s.iter_mut().for_each(|v| *v *= c.qk_scale_factor);
+                    if rope {
+                        self.rope(s, pos);
+                    }
+                }
+                for hh in 0..nkv {
+                    let s = &mut k[i * kvd + hh * hd..i * kvd + (hh + 1) * hd];
+                    rms_inplace(s, c.rms_eps);
+                    if rope {
+                        self.rope(s, pos);
+                    }
+                }
+            }
+            self.write_kv(&mut kv.layers[l], pos0, t, &k, &v);
+            self.attention(&kv.layers[l], l, pos0, t, &q, &mut att);
+            for i in 0..t * qd {
+                att[i] *= sigmoid(g[i]);
+            }
+            qa.quantize(&att, t, qd);
+            matmul(&self.pool, &w.o, &qa, &mut o);
+            for i in 0..t {
+                crms(&o[i * d..(i + 1) * d], w.norms[1], c.post_norm_eps, &mut h[i * d..(i + 1) * d]);
+            }
+            for i in 0..t * d {
+                x[i] += h[i];
+            }
+            // --- MLP
+            for i in 0..t {
+                crms(&x[i * d..(i + 1) * d], w.norms[2], c.rms_eps, &mut h[i * d..(i + 1) * d]);
+            }
+            qa.quantize(&h, t, d);
+            matmul(&self.pool, &w.mg, &qa, &mut m1);
+            matmul(&self.pool, &w.mu, &qa, &mut m2);
+            for i in 0..t * c.inter {
+                m1[i] = silu(m1[i]) * m2[i];
+            }
+            qa.quantize(&m1, t, c.inter);
+            matmul(&self.pool, &w.md, &qa, &mut o);
+            for i in 0..t {
+                crms(&o[i * d..(i + 1) * d], w.norms[3], c.post_norm_eps, &mut h[i * d..(i + 1) * d]);
+            }
+            for i in 0..t * d {
+                x[i] += h[i];
+            }
+            if std::env::var_os("GLINT_DEBUG").is_some() {
+                let m: f64 = x.iter().map(|v| v.abs() as f64).sum::<f64>() / x.len() as f64;
+                let per: Vec<String> = (0..t).map(|i| format!("{:.4}", x[i * d..(i + 1) * d].iter().map(|v| v.abs() as f64).sum::<f64>() / d as f64)).collect();
+                eprintln!("layer {l} done |x|={m:.4} per-token {}", per.join(" "));
+            }
+        }
+        kv.len = pos0 + t;
+
+        let want = want.min(t);
+        if want == 0 {
+            return Forward { logits: Vec::new(), n: 0 };
+        }
+        let mut fin = x[(t - want) * d..].to_vec();
+        for i in 0..want {
+            let r = &mut fin[i * d..(i + 1) * d];
+            rms_inplace(r, c.rms_eps);
+            for j in 0..d {
+                r[j] *= self.store.final_norm[j];
+            }
+        }
+        qa.quantize(&fin, want, d);
+        let head = self.store.lm_head();
+        let mut logits = vec![0f32; want * head.n];
+        matmul(&self.pool, &head, &qa, &mut logits);
+        let (m, cap) = (c.output_multiplier, c.softcap);
+        logits.iter_mut().for_each(|z| *z = cap * ((*z * m) / cap).tanh());
+        Forward { logits, n: want }
+    }
+
+    fn rope(&self, s: &mut [f32], pos: f32) {
+        let half = s.len() / 2;
+        for i in 0..half {
+            let f = (pos * self.inv_freq[i]) as f64;
+            let (sn, cs) = (f.sin() as f32, f.cos() as f32);
+            let (a, b) = (s[i], s[i + half]);
+            s[i] = a * cs - b * sn;
+            s[i + half] = b * cs + a * sn;
+        }
+    }
+
+    fn write_kv(&self, lc: &mut LayerCache, pos0: usize, t: usize, k: &[f32], v: &[f32]) {
+        let c = &self.cfg;
+        let kvd = c.kv_heads * c.head_dim;
+        match lc {
+            LayerCache::Swa(s) => {
+                for i in 0..t {
+                    let slot = (pos0 + i) % s.cap;
+                    for j in 0..kvd {
+                        s.k[slot * kvd + j] = f32_to_bf16(k[i * kvd + j]);
+                        s.v[slot * kvd + j] = f32_to_bf16(v[i * kvd + j]);
+                    }
+                }
+            }
+            LayerCache::Global(gc) => {
+                let hd = gc.hd;
+                let ng = hd / 32;
+                let need = (pos0 + t) * gc.kvh;
+                gc.k.resize(need * hd / 2, 0);
+                gc.v.resize(need * hd / 2, 0);
+                gc.ks.resize(need * ng * 2, 0);
+                gc.vs.resize(need * ng * 2, 0);
+                for i in 0..t {
+                    for hh in 0..gc.kvh {
+                        let e = (pos0 + i) * gc.kvh + hh;
+                        for gi in 0..ng {
+                            let src = i * kvd + hh * hd + gi * 32;
+                            let cb = e * hd / 2 + gi * 16;
+                            let sb = (e * ng + gi) * 2;
+                            quant_q4_group(&k[src..src + 32], &mut gc.k[cb..cb + 16], &mut gc.ks[sb..sb + 2]);
+                            quant_q4_group(&v[src..src + 32], &mut gc.v[cb..cb + 16], &mut gc.vs[sb..sb + 2]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn attention(&self, lc: &LayerCache, l: usize, pos0: usize, t: usize, q: &[f32], out: &mut [f32]) {
+        let c = &self.cfg;
+        let (hd, nh, nkv) = (c.head_dim, c.heads, c.kv_heads);
+        let qd = nh * hd;
+        let kvd = nkv * hd;
+        let group = nh / nkv;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = if c.sliding[l] { c.sliding_window } else { usize::MAX };
+        let outp = P(out.as_mut_ptr());
+        // one task per (token, kv head): dequantize each key once, reuse for 16 q heads
+        self.pool.run(t * nkv, |task| {
+            let (i, kh) = (task / nkv, task % nkv);
+            let pos = pos0 + i;
+            let first = if window == usize::MAX { 0 } else { (pos + 1).saturating_sub(window) };
+            let n = pos + 1 - first;
+            let mut scores = vec![0f32; group * n];
+            let mut kbuf = [0f32; 256];
+            let mut vacc = vec![0f32; group * hd];
+            let qh = |hq: usize| &q[i * qd + hq * hd..i * qd + (hq + 1) * hd];
+            for (jn, p) in (first..=pos).enumerate() {
+                load_kv(lc, p, kh, kvd, hd, true, &mut kbuf[..hd]);
+                for gq in 0..group {
+                    let qv = qh(kh * group + gq);
+                    let mut s = 0f32;
+                    for e in 0..hd {
+                        s += qv[e] * kbuf[e];
+                    }
+                    scores[gq * n + jn] = s * scale;
+                }
+            }
+            for gq in 0..group {
+                let row = &mut scores[gq * n..(gq + 1) * n];
+                let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for r in row.iter_mut() {
+                    *r = (*r - mx).exp();
+                    sum += *r;
+                }
+                let inv = 1.0 / sum;
+                row.iter_mut().for_each(|r| *r *= inv);
+            }
+            for (jn, p) in (first..=pos).enumerate() {
+                load_kv(lc, p, kh, kvd, hd, false, &mut kbuf[..hd]);
+                for gq in 0..group {
+                    let w = scores[gq * n + jn];
+                    let acc = &mut vacc[gq * hd..(gq + 1) * hd];
+                    for e in 0..hd {
+                        acc[e] += w * kbuf[e];
+                    }
+                }
+            }
+            for gq in 0..group {
+                let hq = kh * group + gq;
+                unsafe {
+                    let dst = outp.get().add(i * qd + hq * hd);
+                    std::ptr::copy_nonoverlapping(vacc[gq * hd..].as_ptr(), dst, hd);
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+fn load_kv(lc: &LayerCache, p: usize, kh: usize, kvd: usize, hd: usize, key: bool, out: &mut [f32]) {
+    match lc {
+        LayerCache::Swa(s) => {
+            let slot = p % s.cap;
+            let src = if key { &s.k } else { &s.v };
+            let b = slot * kvd + kh * hd;
+            for e in 0..hd {
+                out[e] = bf16_to_f32(src[b + e]);
+            }
+        }
+        LayerCache::Global(g) => {
+            let tab = f16_table();
+            let ng = hd / 32;
+            let e_idx = p * g.kvh + kh;
+            let (codes, so) = if key { (&g.k, &g.ks) } else { (&g.v, &g.vs) };
+            for gi in 0..ng {
+                let sc = tab.get(so[(e_idx * ng + gi) * 2]);
+                let of = tab.get(so[(e_idx * ng + gi) * 2 + 1]);
+                let cb = e_idx * hd / 2 + gi * 16;
+                for j in 0..16 {
+                    let b = codes[cb + j];
+                    out[gi * 32 + 2 * j] = ((b & 15) as f32 + of) * sc;
+                    out[gi * 32 + 2 * j + 1] = ((b >> 4) as f32 + of) * sc;
+                }
+            }
+        }
+    }
+}
