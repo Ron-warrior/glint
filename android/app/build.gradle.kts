@@ -15,10 +15,20 @@ android {
         versionName = "0.2.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
+    signingConfigs {
+        create("release") {
+            // Fixed release key in the repo so every build has the same signature
+            // and new versions install as upgrades over old ones.
+            storeFile = rootProject.file("keystore/glint-release.p12")
+            storePassword = ""
+            keyAlias = "glint"
+            keyPassword = ""
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
