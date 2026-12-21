@@ -24,10 +24,12 @@ OPTIONS:
   --tokenizer <path>    tokenizer.json (default: next to the model)
   --budget-gb <N>       RAM for weights (default: MemAvailable - 1.5 GB)
   --ring <N>            streaming buffers (default 3)
-  --threads <N>         compute threads (default: CPUs - 1)
+  --threads <N>         compute threads (default: one per big core)
   --ctx <N>             max context tokens (default 32768)
-  --effort <e>          reasoning effort low|medium|high|xhigh (default high)
-  --draft <N>           max speculative tokens per pass (default 8, 0 = off)
+  --effort <e>          reasoning effort off|low|medium|high|xhigh (default high)
+  --draft <N>           max speculative tokens per pass (default 15, 0 = off)
+  --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
+  --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
   --temp/--top-k/--top-p  sampling (defaults 1.0 / 64 / 0.95)
 ";
 
@@ -43,6 +45,8 @@ pub struct Opts {
     pub sampler: SamplerCfg,
     pub port: u16,
     pub host: String,
+    pub drafter: Option<PathBuf>,
+    pub sessions: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Opts {
@@ -55,11 +59,19 @@ fn parse(args: &[String]) -> Opts {
         threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).max(1),
         ctx: 32768,
         effort: "high".into(),
-        draft: 8,
+        draft: 15,
         sampler: SamplerCfg::default(),
         port: 8377,
         host: "127.0.0.1".into(),
+        drafter: None,
+        sessions: None,
     };
+    let dir = o.model.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if dir.join("assistant/model.safetensors").exists() {
+        o.drafter = Some(dir.join("assistant"));
+    }
+    o.sessions = Some(dir.join("sessions"));
+    o.threads = glint_core::cpu::default_threads();
     let mut i = 1;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -77,6 +89,8 @@ fn parse(args: &[String]) -> Opts {
             "--seed" => o.sampler.seed = v.parse().unwrap(),
             "--port" => o.port = v.parse().unwrap(),
             "--host" => o.host = v,
+            "--drafter" => o.drafter = if v == "none" { None } else { Some(v.into()) },
+            "--sessions" => o.sessions = Some(v.into()),
             x => {
                 eprintln!("unknown option {x}\n{USAGE}");
                 std::process::exit(2);
@@ -90,10 +104,35 @@ fn parse(args: &[String]) -> Opts {
 pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String> {
     let tok = Tokenizer::from_file(&o.tokenizer)?;
     log("tokenizer ready");
-    let store = Store::open(&o.model, o.budget, o.ring, |m| log(m))?;
+    log(&format!("cpu: {}, {} compute threads", glint_core::cpu::describe(), o.threads));
+    let mut budget = o.budget;
+    let drafter = match &o.drafter {
+        Some(d) if o.draft > 0 => {
+            log("loading DFlash-2 drafter");
+            let t = std::time::Instant::now();
+            match glint_core::draft::Drafter::load(d, glint_core::q4::MAX_T) {
+                Ok(dr) => {
+                    let b = dr.resident_bytes() as u64;
+                    log(&format!("drafter ready: {:.2} GB in {:.1}s", b as f64 / 1e9, t.elapsed().as_secs_f64()));
+                    budget = budget.saturating_sub(b);
+                    Some(dr)
+                }
+                Err(e) => {
+                    log(&format!("drafter unavailable ({e}); using n-gram drafting"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let store = Store::open(&o.model, budget, o.ring, |m| log(m))?;
     let model = Model::new(store, o.threads);
     let mut e = Engine::new(model, tok, o.ctx);
     e.draft_max = o.draft;
+    e.session_dir = o.sessions.clone();
+    if let Some(d) = drafter {
+        e.attach_drafter(d);
+    }
     Ok(e)
 }
 
@@ -113,7 +152,13 @@ fn today() -> String {
 }
 
 pub fn chat_options(effort: &str) -> ChatOptions {
-    ChatOptions { reasoning_effort: effort.into(), current_date: Some(today()), ..Default::default() }
+    let off = matches!(effort, "off" | "none" | "no");
+    ChatOptions {
+        reasoning_effort: if off { "low".into() } else { effort.into() },
+        think: !off,
+        current_date: Some(today()),
+        ..Default::default()
+    }
 }
 
 fn main() {
@@ -241,8 +286,9 @@ fn cmd_chat(o: Opts) {
             history.clear();
             continue;
         }
-        history.push(Message { role: "user".into(), content: line });
+        history.push(Message { role: "user".into(), content: line, ..Default::default() });
         let mut reply = String::new();
+        let mut thought = String::new();
         let params = GenParams { max_new: 4096, sampler: o.sampler.clone() };
         let st = e.chat(
             &history,
@@ -256,8 +302,10 @@ fn cmd_chat(o: Opts) {
                     Event::ChannelStart(_) => print!("\x1b[0m\n"),
                     Event::Text { channel, text } => {
                         print!("{text}");
-                        if channel != "self" {
+                        if channel == "user" {
                             reply.push_str(text);
+                        } else if channel == "self" {
+                            thought.push_str(text);
                         }
                     }
                     Event::End => print!("\x1b[0m"),
@@ -266,7 +314,7 @@ fn cmd_chat(o: Opts) {
                 true
             },
         );
-        history.push(Message { role: "assistant".into(), content: reply });
+        history.push(Message { role: "assistant".into(), content: reply, reasoning: thought });
         eprintln!(
             "\n\x1b[2m[{} tok, {:.2} tok/s, prefill {} tok in {:.1}s, reused {}, {} passes, draft acc {}/{}]\x1b[0m",
             st.gen_tokens, st.tok_per_sec(), st.prompt_tokens - st.reused_tokens, st.prefill_secs,
@@ -278,7 +326,7 @@ fn cmd_chat(o: Opts) {
 fn cmd_bench(o: Opts) {
     let mut e = load_engine(&o, &mut |m| eprintln!("[glint] {m}")).unwrap();
     let cancel = AtomicBool::new(false);
-    let msgs = vec![Message { role: "user".into(), content: "Write a haiku about a phone that thinks.".into() }];
+    let msgs = vec![Message { role: "user".into(), content: "Write a haiku about a phone that thinks.".into(), ..Default::default() }];
     let params = GenParams { max_new: 64, sampler: o.sampler.clone() };
     let st = e.chat(&msgs, &chat_options("low"), &params, &cancel, &mut |_, _| {}, &mut |ev, _| {
         if let Event::Text { text, .. } = ev {
