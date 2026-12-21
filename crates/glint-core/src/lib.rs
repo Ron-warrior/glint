@@ -5,6 +5,8 @@
 pub mod chat;
 pub mod config;
 pub mod cpu;
+pub mod diag;
+pub mod gpu;
 pub mod draft;
 pub mod engine;
 pub mod format;

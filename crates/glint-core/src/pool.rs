@@ -44,9 +44,12 @@ impl Pool {
     pub fn new(n: usize) -> Pool {
         let shared = Arc::new(Shared { gen: AtomicU64::new(0), job: Mutex::new(None), stop: AtomicBool::new(false) });
         let mut handles = Vec::new();
-        for _ in 1..n.max(1) {
+        let big = crate::cpu::topology().big.len();
+        for i in 1..n.max(1) {
             let s = shared.clone();
-            handles.push(thread::spawn(move || worker(s)));
+            // first fill the big cores (X4 + A720s), extra threads may use any core
+            let on_big = i < big;
+            handles.push(thread::spawn(move || worker(s, on_big)));
         }
         let threads = handles.iter().map(|h| h.thread().clone()).collect();
         Pool { shared, threads, handles }
@@ -87,8 +90,12 @@ impl Pool {
     }
 }
 
-fn worker(s: Arc<Shared>) {
-    crate::cpu::pin_current_to_big();
+fn worker(s: Arc<Shared>, on_big: bool) {
+    if on_big {
+        crate::cpu::pin_current_to_big();
+    } else {
+        crate::cpu::pin_current_to_all();
+    }
     let mut seen = 0u64;
     loop {
         let mut spins = 0u32;

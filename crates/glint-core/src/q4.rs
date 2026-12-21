@@ -141,14 +141,20 @@ pub fn matmul(pool: &Pool, w: &Q4, a: &QAct, out: &mut [f32]) {
     assert!(a.t <= MAX_T);
     assert_eq!(out.len(), a.t * w.n);
     let rows_per_task = if a.t == 1 { 32 } else { 16 };
-    let tasks = w.n.div_ceil(rows_per_task);
+    // the Adreno GPU takes the tail rows (if enabled), the big cores the rest
+    let gpu = crate::gpu::split(w, a);
+    let n_cpu = gpu.as_ref().map(|g| g.0).unwrap_or(w.n);
+    let tasks = n_cpu.div_ceil(rows_per_task);
     let outp = SendPtr(out.as_mut_ptr());
     pool.run(tasks, |task| {
         let r0 = task * rows_per_task;
-        let r1 = (r0 + rows_per_task).min(w.n);
+        let r1 = (r0 + rows_per_task).min(n_cpu);
         let o = outp;
         unsafe { kernel_rows(w, a, r0, r1, o.0) };
     });
+    if let Some((_, finish)) = gpu {
+        finish(out);
+    }
 }
 
 #[derive(Clone, Copy)]

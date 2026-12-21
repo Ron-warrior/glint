@@ -45,6 +45,8 @@ class EngineService : Service() {
         if (Prefs.threads(this) > 0) cmd += listOf("--threads", Prefs.threads(this).toString())
         if (budget > 0f) cmd += listOf("--budget-gb", budget.toString())
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+        // lets the engine find the Adreno OpenCL driver (it falls back to the CPU if it can't)
+        pb.environment()["LD_LIBRARY_PATH"] = "/vendor/lib64:/system/vendor/lib64:/system/lib64"
         pb.redirectOutput(File(filesDir, "engine.log"))
         proc = pb.start()
         wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)

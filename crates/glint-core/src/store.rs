@@ -147,8 +147,20 @@ impl<'a> Drop for LayerRef<'a> {
     }
 }
 
-fn open_direct(path: &Path) -> File {
-    if std::env::var_os("GLINT_NO_DIRECT").is_some() {
+/// Flash read settings, chosen by the on-device tuner (see diag.rs).
+pub struct IoConfig {
+    pub direct: std::sync::atomic::AtomicBool,
+    pub lanes: std::sync::atomic::AtomicUsize,
+    pub chunk_mb: std::sync::atomic::AtomicUsize,
+}
+pub static IO: IoConfig = IoConfig {
+    direct: std::sync::atomic::AtomicBool::new(true),
+    lanes: std::sync::atomic::AtomicUsize::new(8),
+    chunk_mb: std::sync::atomic::AtomicUsize::new(2),
+};
+
+pub fn open_direct(path: &Path) -> File {
+    if std::env::var_os("GLINT_NO_DIRECT").is_some() || !IO.direct.load(Ordering::Relaxed) {
         return File::open(path).expect("open weights");
     }
     let direct = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path);
@@ -160,9 +172,12 @@ fn open_direct(path: &Path) -> File {
 
 /// Read a region into buf using `par` parallel chunked preads.
 #[allow(non_snake_case)]
-fn read_region(path_fd: i32, fallback_fd: i32, r: &Region, buf: &mut AlignedBuf, par: usize) -> std::io::Result<()> {
-    let chunk_mb: usize = std::env::var("GLINT_CHUNK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    let par: usize = std::env::var("GLINT_IO_PAR").ok().and_then(|v| v.parse().ok()).unwrap_or(par).max(1);
+pub fn read_region(path_fd: i32, fallback_fd: i32, r: &Region, buf: &mut AlignedBuf, par: usize) -> std::io::Result<()> {
+    let _ = par;
+    let chunk_mb: usize =
+        std::env::var("GLINT_CHUNK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(IO.chunk_mb.load(Ordering::Relaxed)).max(1);
+    let par: usize =
+        std::env::var("GLINT_IO_PAR").ok().and_then(|v| v.parse().ok()).unwrap_or(IO.lanes.load(Ordering::Relaxed)).max(1);
     let CHUNK: usize = chunk_mb << 20;
     let len = r.len as usize;
     let dst = &mut buf.as_mut_slice()[..len];

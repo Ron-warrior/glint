@@ -32,6 +32,15 @@ object GlintClient {
         val lastIoShare: Double = 0.0,
         val lastDraftShare: Double = 0.0,
         val hasLast: Boolean = false,
+        // live
+        val availableGb: Double = 0.0,
+        val swappedGb: Double = 0.0,
+        val flashSwapGb: Double = 0.0,
+        val gpuShare: Double = 0.0,
+        // speed test
+        val tuneState: String = "",
+        val tuneMessage: String = "",
+        val tuneText: String = "",
     )
 
     sealed interface Chunk {
@@ -49,9 +58,18 @@ object GlintClient {
             val j = JSONObject(c.inputStream.bufferedReader().readText())
             val plan = j.optJSONObject("plan")
             val last = j.optJSONObject("last")
+            val live = j.optJSONObject("live")
+            val tune = j.optJSONObject("tune")
             val passes = last?.optInt("passes") ?: 0
             val gen = last?.optDouble("gen_s") ?: 0.0
             Status(
+                availableGb = live?.optDouble("available_gb") ?: 0.0,
+                swappedGb = live?.optDouble("engine_swapped_gb") ?: 0.0,
+                flashSwapGb = live?.optDouble("flash_swap_gb") ?: 0.0,
+                gpuShare = live?.optDouble("gpu_share") ?: 0.0,
+                tuneState = tune?.optString("state") ?: "",
+                tuneMessage = tune?.optString("message") ?: "",
+                tuneText = tune?.optString("text") ?: "",
                 drafter = plan?.optBoolean("drafter") ?: false,
                 cpu = plan?.optString("cpu") ?: "",
                 threads = plan?.optInt("threads") ?: 0,
@@ -70,6 +88,15 @@ object GlintClient {
             )
         } catch (e: Exception) {
             Status("offline")
+        }
+    }
+
+    /** Start the on-device speed test (tunes flash, cores and GPU, then times a short reply). */
+    suspend fun startTune() = withContext(Dispatchers.IO) {
+        runCatching {
+            val c = URL("$BASE/v1/tune").openConnection() as HttpURLConnection
+            c.requestMethod = "POST"; c.doOutput = true
+            c.outputStream.close(); c.inputStream.close()
         }
     }
 
