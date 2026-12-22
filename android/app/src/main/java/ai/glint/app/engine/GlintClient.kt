@@ -41,6 +41,7 @@ object GlintClient {
         val tuneState: String = "",
         val tuneMessage: String = "",
         val tuneText: String = "",
+        val tuneNote: String = "",
     )
 
     sealed interface Chunk {
@@ -70,6 +71,7 @@ object GlintClient {
                 tuneState = tune?.optString("state") ?: "",
                 tuneMessage = tune?.optString("message") ?: "",
                 tuneText = tune?.optString("text") ?: "",
+                tuneNote = tune?.optString("note") ?: "",
                 drafter = plan?.optBoolean("drafter") ?: false,
                 cpu = plan?.optString("cpu") ?: "",
                 threads = plan?.optInt("threads") ?: 0,

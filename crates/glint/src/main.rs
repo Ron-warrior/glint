@@ -22,8 +22,8 @@ USAGE:
 
 OPTIONS:
   --tokenizer <path>    tokenizer.json (default: next to the model)
-  --budget-gb <N>       RAM for weights (default: MemAvailable - 1.5 GB)
-  --ring <N>            streaming buffers (default 3)
+  --budget-gb <N>       RAM for weights + drafter (default: auto, keeps 2.5 GB free)
+  --ring <N>            streaming buffers (default 2)
   --threads <N>         compute threads (default: one per big core)
   --ctx <N>             max context tokens (default 32768)
   --effort <e>          reasoning effort off|low|medium|high|xhigh (default high)
@@ -38,6 +38,8 @@ pub struct Opts {
     pub model: PathBuf,
     pub tokenizer: PathBuf,
     pub budget: u64,
+    /// true when --budget-gb was given: use it even if RAM is short
+    pub budget_fixed: bool,
     pub ring: usize,
     pub threads: usize,
     pub ctx: usize,
@@ -58,7 +60,8 @@ fn parse(args: &[String]) -> Opts {
         tokenizer: model.parent().unwrap_or(Path::new(".")).join("tokenizer.json"),
         model,
         budget: auto_budget(3 << 29),
-        ring: 3,
+        budget_fixed: false,
+        ring: 2,
         threads: glint_core::cpu::default_threads(),
         ctx: 32768,
         effort: "high".into(),
@@ -90,7 +93,10 @@ fn parse(args: &[String]) -> Opts {
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--tokenizer" => o.tokenizer = v.into(),
-            "--budget-gb" => o.budget = (v.parse::<f64>().unwrap() * 1e9) as u64,
+            "--budget-gb" => {
+                o.budget = (v.parse::<f64>().unwrap() * 1e9) as u64;
+                o.budget_fixed = true;
+            }
             "--ring" => o.ring = v.parse().unwrap(),
             "--threads" => o.threads = v.parse().unwrap(),
             "--ctx" => o.ctx = v.parse().unwrap(),
@@ -125,6 +131,7 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
         log(&format!("GPU off ({})", glint_core::gpu::describe()));
     }
     let mut budget = o.budget;
+    let mut drafter_b = 0u64;
     let drafter = match &o.drafter {
         Some(d) if o.draft > 0 => {
             log("loading DFlash-2 drafter");
@@ -132,6 +139,7 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
             match glint_core::draft::Drafter::load(d, glint_core::q4::MAX_T) {
                 Ok(dr) => {
                     let b = dr.resident_bytes() as u64;
+                    drafter_b = b;
                     log(&format!("drafter ready: {:.2} GB in {:.1}s", b as f64 / 1e9, t.elapsed().as_secs_f64()));
                     budget = budget.saturating_sub(b);
                     Some(dr)
@@ -144,6 +152,17 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
         }
         _ => None,
     };
+    if !o.budget_fixed {
+        // A tuned or auto budget is only a wish: never load more than the phone
+        // can hold right now, or Android swaps the weights to flash. Keep at
+        // least the LM head and the stream buffers so a pass still overlaps.
+        let h = glint_core::format::read_header(&o.model)?;
+        let layer = h.layers.iter().map(|r| r.len).max().unwrap_or(1);
+        let floor = h.lm_head.len + layer * o.ring.max(2) as u64;
+        let room = auto_budget((glint_core::diag::RESERVE_GB * 1e9) as u64).saturating_sub(drafter_b);
+        budget = budget.min(room).max(floor);
+        log(&format!("RAM budget for this start: {:.1} GB (weights + drafter)", (budget + drafter_b) as f64 / 1e9));
+    }
     let store = Store::open(&o.model, budget, o.ring, |m| log(m))?;
     let model = Model::new(store, o.threads);
     let mut e = Engine::new(model, tok, o.ctx);

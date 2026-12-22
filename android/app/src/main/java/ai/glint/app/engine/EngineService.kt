@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * Keeps the Rust engine (`libglint.so`, an executable) alive in its own
@@ -25,11 +26,13 @@ class EngineService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
-        if (proc?.isAlive != true) launch()
+        if (intent?.action == ACTION_RESTART || proc?.isAlive != true) launch()
         return START_STICKY
     }
 
     private fun launch() {
+        // Stop and wait for the old engine first: it must release its RAM and port 8377.
+        stopEngine()
         val bin = File(applicationInfo.nativeLibraryDir, "libglint.so")
         val model = Paths.model(this)
         if (!bin.exists() || !model.exists()) return
@@ -53,9 +56,26 @@ class EngineService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "glint:engine").apply { acquire() }
     }
 
-    override fun onDestroy() {
-        proc?.destroy()
+    /** Destroy the engine process and wait until it is gone. */
+    private fun stopEngine() {
+        val p = proc
+        proc = null
+        if (p != null) {
+            p.destroy()
+            try {
+                if (!p.waitFor(3, TimeUnit.SECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(2, TimeUnit.SECONDS)
+                }
+            } catch (_: Exception) {
+            }
+        }
         wake?.let { if (it.isHeld) it.release() }
+        wake = null
+    }
+
+    override fun onDestroy() {
+        stopEngine()
         super.onDestroy()
     }
 
@@ -83,9 +103,11 @@ class EngineService : Service() {
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, EngineService::class.java))
         }
+        const val ACTION_RESTART = "ai.glint.app.action.RESTART_ENGINE"
+        /** Ask the running service to replace the engine; the service stops the old
+         *  process and waits for it before starting a new one. */
         fun restart(ctx: Context) {
-            ctx.stopService(Intent(ctx, EngineService::class.java))
-            start(ctx)
+            ctx.startForegroundService(Intent(ctx, EngineService::class.java).setAction(ACTION_RESTART))
         }
     }
 }

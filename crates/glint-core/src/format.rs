@@ -47,6 +47,7 @@ pub struct Region {
     pub len: u64,
 }
 
+#[derive(Clone, Debug)]
 pub struct Header {
     pub config: Config,
     pub tensors: BTreeMap<String, Entry>,

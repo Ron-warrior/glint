@@ -122,6 +122,14 @@ pub fn swapped_gb() -> f64 {
     get(&kv_file("/proc/self/status"), "VmSwap") as f64 / 1048576.0
 }
 
+/// Free RAM the engine leaves for Android so the phone never swaps its weights to flash.
+pub const RESERVE_GB: f64 = 2.5;
+
+/// MemAvailable now, in GB, or None.
+pub fn mem_available_gb() -> Option<f64> {
+    crate::mmap::mem_available().map(|b| b as f64 / 1e9)
+}
+
 pub fn cpus() -> Value {
     let t = crate::cpu::topology();
     let mut ids = t.all.clone();
@@ -428,23 +436,27 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     crate::gpu::restore_state(saved_cpu);
     drop(synth);
     rep["system"] = system();
-    // HyperOS swapping our weights out (zram or "Memory extension") makes pinned
-    // layers slower than streaming them: give memory back if that is happening
+    // Swapping Glint's weights to flash is slower than streaming them and fights
+    // the streamer. Keep RESERVE_GB free so the phone never starts to swap.
     let swapped = swapped_gb();
     let avail = memory()["available_gb"].as_f64().unwrap_or(0.0);
-    if swapped > 0.1 && budget_gb > 0.0 {
-        let nb = (budget_gb - swapped - 0.5).max(1.0);
-        log(&format!("{swapped:.2} GB of Glint's memory was swapped out: lowering the RAM budget to {nb:.1} GB"));
-        t.budget_gb = Some(nb);
-    } else if avail > 1.5 && budget_gb > 0.0 {
-        // RAM no layer is using: pin more layers (each pinned layer skips a flash read per pass)
-        let nb = (budget_gb + avail - 1.0).min(8.5);
-        log(&format!("{avail:.2} GB of RAM is free: raising the RAM budget from {budget_gb:.1} to {nb:.1} GB"));
-        t.budget_gb = Some(nb);
+    let mut effective = budget_gb;
+    if budget_gb > 0.0 {
+        if swapped > 0.1 {
+            // Give back what the phone pushed to swap, plus a margin.
+            effective = (budget_gb - swapped - 0.5).max(0.5);
+            log(&format!("{swapped:.2} GB of Glint's memory was swapped out: lowering the RAM budget from {budget_gb:.1} to {effective:.1} GB"));
+        } else if avail > RESERVE_GB + 0.25 {
+            // RAM no layer is using: pin more layers (each pinned layer skips a flash read per pass)
+            effective = (budget_gb + avail - RESERVE_GB).min(8.5);
+            log(&format!("{avail:.2} GB of RAM is free: raising the RAM budget from {budget_gb:.1} to {effective:.1} GB (keeping {RESERVE_GB:.1} GB free)"));
+        }
+        t.budget_gb = Some(effective);
+    } else {
+        effective = t.budget_gb.unwrap_or(budget_gb);
     }
-    let effective = t.budget_gb.unwrap_or(budget_gb);
     rep["budget_gb"] = json!(effective);
-    rep["budget_changed"] = json!(t.budget_gb.map(|b| (b - budget_gb).abs() > 0.2).unwrap_or(false));
+    rep["budget_changed"] = json!(budget_gb > 0.0 && (effective - budget_gb).abs() > 0.2);
     t.save(model).map_err(|e| e.to_string())?;
     rep["tune"] = json!({"direct": t.direct, "lanes": t.lanes, "chunk_mb": t.chunk_mb, "threads": t.threads, "gpu_share": t.gpu_share});
     Ok(TuneReport { tune: t, report: rep })
@@ -462,7 +474,15 @@ pub fn text_report(v: &Value) -> String {
             if p["lm_head_pinned"].as_bool() == Some(true) { "in RAM" } else { "streamed" });
     }
     if let Some(b) = v.get("budget_gb") {
-        let note = if v.get("budget_changed").and_then(|x| x.as_bool()).unwrap_or(false) { " (restart engine to apply)" } else { "" };
+        let note = if v.get("budget_applied").and_then(|x| x.as_bool()).unwrap_or(false) {
+            " (applied now)"
+        } else if v.get("budget_kept").and_then(|x| x.as_bool()).unwrap_or(false) {
+            " (kept the previous plan)"
+        } else if v.get("budget_changed").and_then(|x| x.as_bool()).unwrap_or(false) {
+            " (restart engine to apply)"
+        } else {
+            " (in use)"
+        };
         s += &format!("RAM budget (weights + drafter): {:.1} GB{note}\n", b.as_f64().unwrap_or(0.0));
     }
     s += &format!("Flash: best {} GB/s ({})\n", v["flash"]["best_gbps"], v["tune"]);
