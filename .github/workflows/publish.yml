@@ -12,7 +12,7 @@ on:
         description: Release ID that gets the APK
         required: true
       apk_url:
-        description: Temporary download URL of the locally built APK
+        description: Temporary download URL of the locally built APK, or 'skip' if the APK is already attached
         required: true
       apk_sha256:
         description: Expected SHA-256 of the APK
@@ -52,6 +52,7 @@ jobs:
           git tag -f "$TAG" HEAD
           git push -f origin "refs/tags/${TAG}"
       - name: Download and check the APK
+        if: inputs.apk_url != 'skip'
         env:
           APK_URL: ${{ inputs.apk_url }}
           APK_SHA256: ${{ inputs.apk_sha256 }}
@@ -63,6 +64,7 @@ jobs:
           echo "${APK_SHA256}  dist/${ASSET_NAME}" | sha256sum -c -
           ls -l "dist/${ASSET_NAME}"
       - name: Upload the APK to the release
+        if: inputs.apk_url != 'skip'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release_id }}
