@@ -19,10 +19,31 @@ struct State {
 
 pub fn serve(o: Opts) {
     let addr = format!("{}:{}", o.host, o.port);
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
-        eprintln!("bind {addr}: {e}");
-        std::process::exit(1)
-    });
+    // A restart starts the new engine while the old one may still be exiting:
+    // retry the bind for a few seconds before giving up.
+    let listener = {
+        let mut last = None;
+        let mut got = None;
+        for _ in 0..50 {
+            match TcpListener::bind(&addr) {
+                Ok(l) => {
+                    got = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        match got {
+            Some(l) => l,
+            None => {
+                eprintln!("bind {addr}: {}", last.unwrap());
+                std::process::exit(1)
+            }
+        }
+    };
     eprintln!("[glint] listening on http://{addr}");
     let st = Arc::new(State {
         engine: Mutex::new(None),
@@ -46,19 +67,12 @@ pub fn serve(o: Opts) {
             };
             match load_engine(&st.opts, &mut log) {
                 Ok(e) => {
-                    let p = &e.model.store.plan;
                     let mut s = st.status.lock().unwrap();
                     s["state"] = json!("ready");
-                    s["plan"] = json!({
-                        "layers_in_ram": p.pinned_count(), "layers_total": p.pinned.len(),
-                        "streamed_gb_per_pass": p.streamed_bytes_per_pass() as f64 / 1e9,
-                        "budget_gb": p.budget as f64 / 1e9, "summary": p.describe(),
-                        "drafter": e.drafter.is_some(),
-                        "drafter_gb": e.drafter.as_ref().map(|d| d.resident_bytes() as f64 / 1e9).unwrap_or(0.0),
-                        "cpu": glint_core::cpu::describe(), "threads": st.opts.threads,
-                    });
+                    s["plan"] = plan_json(&e);
                     drop(s);
                     *st.engine.lock().unwrap() = Some(e);
+                    spawn_watchdog(st.clone());
                 }
                 Err(err) => {
                     let mut s = st.status.lock().unwrap();
@@ -254,7 +268,111 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// The app's "Speed test": tune flash/cores/GPU, then time a short reply.
+fn plan_json(e: &Engine) -> Value {
+    let p = &e.model.store.plan;
+    json!({
+        "layers_in_ram": p.pinned_count(), "layers_total": p.pinned.len(),
+        "streamed_gb_per_pass": p.streamed_bytes_per_pass() as f64 / 1e9,
+        "budget_gb": p.budget as f64 / 1e9, "summary": p.describe(),
+        "drafter": e.drafter.is_some(),
+        "drafter_gb": e.drafter.as_ref().map(|d| d.resident_bytes() as f64 / 1e9).unwrap_or(0.0),
+        "cpu": glint_core::cpu::describe(), "threads": e.model.pool.threads(),
+    })
+}
+
+enum BudgetResult {
+    /// The new plan is in use now.
+    Applied,
+    /// The phone could not hold the new plan; the previous plan stays.
+    Kept,
+    /// The target plan is the one already running.
+    Unchanged,
+}
+
+fn save_budget(path: &std::path::Path, gb: f64) {
+    let mut t = glint_core::diag::Tune::load(path).unwrap_or_default();
+    t.budget_gb = Some(gb);
+    let _ = t.save(path);
+}
+
+/// Weights budget the engine must keep: the LM head, two stream buffers and the
+/// drafter are never given up, or a pass would read the LM head twice and stall.
+fn min_weights(e: &Engine, ring: usize) -> u64 {
+    e.model.store.header.lm_head.len + e.model.store.plan.layer_bytes.max(1) * ring.max(2) as u64
+}
+
+/// Rebuild the RAM plan to `target_total` bytes (weights + drafter), then check
+/// that the phone did not start swapping. If it did, restore the old plan.
+fn apply_budget(
+    engine: &mut Engine,
+    path: &std::path::Path,
+    ring: usize,
+    target_total: u64,
+    drafter_b: u64,
+    log: &dyn Fn(&str),
+) -> Result<BudgetResult, String> {
+    let old_weights = engine.model.store.plan.budget;
+    let old_total = old_weights + drafter_b;
+    let want = target_total.saturating_sub(drafter_b).max(min_weights(engine, ring));
+    if want == old_weights {
+        save_budget(path, old_total as f64 / 1e9);
+        return Ok(BudgetResult::Unchanged);
+    }
+    let sw0 = glint_core::diag::swapped_gb();
+    engine.model.store.rebuild(path, want, ring, |m| eprintln!("[plan] {m}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let sw1 = glint_core::diag::swapped_gb();
+    if sw1 > sw0 + 0.15 {
+        // Not enough RAM: return to the plan that was running before.
+        engine
+            .model
+            .store
+            .rebuild(path, old_weights, ring, |m| eprintln!("[plan] {m}"))
+            .map_err(|e| format!("{e} (while restoring the old plan)"))?;
+        save_budget(path, old_total as f64 / 1e9);
+        log(&format!("the new RAM plan did not fit ({:.2} GB swapped out): kept {:.1} GB", sw1, old_total as f64 / 1e9));
+        return Ok(BudgetResult::Kept);
+    }
+    save_budget(path, (want + drafter_b) as f64 / 1e9);
+    log(&format!("RAM plan now: {}", engine.model.store.plan.describe()));
+    Ok(BudgetResult::Applied)
+}
+
+/// When Android swaps Glint's memory out, give RAM back by itself so the next
+/// reply does not read its weights through page faults.
+fn spawn_watchdog(st: Arc<State>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        let Ok(mut guard) = st.engine.try_lock() else { continue };
+        let Some(engine) = guard.as_mut() else { continue };
+        let sw = glint_core::diag::swapped_gb();
+        if sw <= 0.25 {
+            continue;
+        }
+        let drafter_b = engine.drafter.as_ref().map(|d| d.resident_bytes() as u64).unwrap_or(0);
+        let old = engine.model.store.plan.budget;
+        let floor = min_weights(engine, st.opts.ring);
+        if old <= floor {
+            continue; // already as small as it can work
+        }
+        let cut = ((sw + 0.5) * 1e9) as u64;
+        let want = old.saturating_sub(cut).max(floor);
+        let path = st.opts.model.clone();
+        match engine.model.store.rebuild(&path, want, st.opts.ring, |m| eprintln!("[plan] {m}")) {
+            Ok(()) => {
+                let total = (want + drafter_b) as f64 / 1e9;
+                save_budget(&path, total);
+                let mut s = st.status.lock().unwrap();
+                s["plan"] = plan_json(engine);
+                s["message"] = json!(format!("lowered the RAM plan to {:.1} GB: Android had swapped {:.1} GB to flash", total, sw));
+            }
+            Err(e) => eprintln!("[plan] watchdog rebuild failed: {e}"),
+        }
+    });
+}
+
+/// The app's "Speed test": tune flash/cores/GPU, apply the new RAM plan live,
+/// then time a short reply.
 fn run_tune(st: Arc<State>) {
     let log = |m: &str| {
         eprintln!("[tune] {m}");
@@ -266,7 +384,12 @@ fn run_tune(st: Arc<State>) {
     };
     let mut guard = st.engine.lock().unwrap();
     let prev = glint_core::diag::Tune::load(&st.opts.model).unwrap_or_default();
-    let budget_gb = st.opts.budget as f64 / 1e9;
+    // Measure from the budget the running engine actually holds.
+    let (cur_weights, drafter_b) = match guard.as_ref() {
+        Some(e) => (e.model.store.plan.budget, e.drafter.as_ref().map(|d| d.resident_bytes() as u64).unwrap_or(0)),
+        None => (0, 0),
+    };
+    let budget_gb = (cur_weights + drafter_b) as f64 / 1e9;
     let mut rep = match glint_core::diag::tune(&st.opts.model, &prev, budget_gb, log) {
         Ok(r) => r.report,
         Err(e) => {
@@ -282,6 +405,36 @@ fn run_tune(st: Arc<State>) {
             log(&format!("switched to {} compute threads", fresh.threads));
         }
         glint_core::gpu::enable(fresh.gpu_share);
+        // Apply the new RAM budget right away by rebuilding the residency plan in place.
+        let path = st.opts.model.clone();
+        let old_total = cur_weights + drafter_b;
+        let mut shrank = false;
+        if rep["budget_changed"].as_bool() == Some(true) {
+            if let Some(gb) = fresh.budget_gb {
+                let target = (gb.max(0.0) * 1e9) as u64;
+                match apply_budget(engine, &path, st.opts.ring, target, drafter_b, &log) {
+                    Ok(BudgetResult::Applied) => {
+                        shrank = target < old_total;
+                        let total = (engine.model.store.plan.budget + drafter_b) as f64 / 1e9;
+                        rep["budget_gb"] = json!(total);
+                        rep["budget_changed"] = json!(false);
+                        rep["budget_applied"] = json!(true);
+                    }
+                    Ok(BudgetResult::Kept) => {
+                        let total = (engine.model.store.plan.budget + drafter_b) as f64 / 1e9;
+                        rep["budget_gb"] = json!(total);
+                        rep["budget_changed"] = json!(false);
+                        rep["budget_kept"] = json!(true);
+                    }
+                    Ok(BudgetResult::Unchanged) => {
+                        let total = (engine.model.store.plan.budget + drafter_b) as f64 / 1e9;
+                        rep["budget_gb"] = json!(total);
+                        rep["budget_changed"] = json!(false);
+                    }
+                    Err(e) => log(&format!("could not apply the new RAM plan: {e}")),
+                }
+            }
+        }
         log("timing a short reply");
         let msgs = vec![Message { role: "user".into(), content: "List the planets of the solar system, one per line.".into(), ..Default::default() }];
         let mut sampler = st.opts.sampler.clone();
@@ -306,7 +459,25 @@ fn run_tune(st: Arc<State>) {
             "draft_s": (s.draft_secs * 100.0).round() / 100.0,
             "drafted": s.drafted, "accepted": s.accepted,
         });
+        // If the plan had to shrink because of swap, the reply brought those pages
+        // back in. Use the RAM that is really free now (after the swap is repaid).
+        if shrank {
+            if let Some(avail) = glint_core::diag::mem_available_gb() {
+                let spare = avail - glint_core::diag::swapped_gb() - glint_core::diag::RESERVE_GB;
+                let now_total = engine.model.store.plan.budget + drafter_b;
+                if spare > 0.5 {
+                    let up = now_total + (spare * 1e9) as u64;
+                    if up > now_total + (0.25e9) as u64 {
+                        if let Ok(BudgetResult::Applied) = apply_budget(engine, &path, st.opts.ring, up, drafter_b, &log) {
+                            let total = (engine.model.store.plan.budget + drafter_b) as f64 / 1e9;
+                            rep["budget_gb"] = json!(total);
+                        }
+                    }
+                }
+            }
+        }
     }
+    let plan = guard.as_ref().map(plan_json);
     if let Some(engine) = guard.as_ref() {
         let p = &engine.model.store.plan;
         rep["plan"] = json!({
@@ -317,10 +488,18 @@ fn run_tune(st: Arc<State>) {
     }
     drop(guard);
     let text = glint_core::diag::text_report(&rep);
+    let note = if rep["budget_applied"].as_bool() == Some(true) {
+        "Threads, GPU and the new RAM plan are active now."
+    } else if rep["budget_kept"].as_bool() == Some(true) {
+        "Threads and GPU are active now. The new RAM plan caused swap, so the old plan was kept."
+    } else if rep["budget_changed"].as_bool() == Some(true) {
+        "Threads and GPU are active now. Restart the engine to apply the new RAM budget."
+    } else {
+        "Threads, GPU and the RAM plan are active now."
+    };
     let mut stt = st.status.lock().unwrap();
-    if let Some(p) = stt["plan"].as_object_mut() {
-        p.insert("threads".into(), json!(fresh.threads));
+    if let Some(p) = plan {
+        stt["plan"] = p;
     }
-    stt["tune"] = json!({"state": "done", "report": rep, "text": text,
-        "note": "Threads and GPU are active now. Restart the engine to apply a new RAM budget."});
+    stt["tune"] = json!({"state": "done", "report": rep, "text": text, "note": note});
 }

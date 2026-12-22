@@ -73,8 +73,9 @@ arm64 engine. Locally: `cargo build --release --target aarch64-unknown-linux-mus
   only enabled when the speed test shows it makes a pass faster.
 - **HyperOS**: setup panel for battery No restrictions, Autostart, Game Turbo and
   Performance mode. It warns when Memory extension (swap on flash) is on and when the
-  engine's own memory was swapped out, in which case the speed test lowers the RAM budget.
-  It also shows thermal status and headroom.
+  engine's own memory was swapped out. The engine never loads more than the phone has
+  free, the speed test applies a new RAM budget live, and a watchdog lowers the plan
+  when Android swaps Glint out. It also shows thermal status and headroom.
 - **NPU**: the 8s Gen 3 has a Hexagon v73. Qualcomm's toolkit can't represent Meta's fp16
   group offsets exactly, and HyperOS blocks unsigned NPU code from apps. The speed test
   reports whether the NPU is reachable, but it isn't used.

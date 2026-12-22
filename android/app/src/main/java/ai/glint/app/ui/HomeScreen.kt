@@ -54,7 +54,7 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                         color = g.accent, trackColor = g.hairline, modifier = Modifier.fillMaxWidth().clip(CircleShape)
                     )
                     Spacer(Modifier.height(8.dp))
-                    Small("%.1f GB budget · %.1f GB streamed from UFS 4.0 per pass".format(s.budgetGb, s.streamedGb))
+                    Small("%.1f GB for weights · %.1f GB streamed from UFS 4.0 per pass".format(s.budgetGb, s.streamedGb))
                 } else Small("Available once the engine has loaded.")
             }
             Panel("RAM for weights", Modifier.fillMaxWidth()) {

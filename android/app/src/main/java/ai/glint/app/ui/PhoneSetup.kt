@@ -120,7 +120,7 @@ fun PhoneSetupPanel(vm: ChatViewModel) {
         if (s.swappedGb > 0.1) {
             SetupRow(
                 "%.1f GB of Glint's memory was swapped out".format(s.swappedGb),
-                "HyperOS squeezed it out of RAM, which is slower than streaming. Run the speed test: it lowers the RAM budget to fit.",
+                "HyperOS squeezed it out of RAM, which is slower than streaming. Glint lowers the RAM plan by itself within a minute; the speed test can tune it again.",
                 null
             )
         }
@@ -152,7 +152,7 @@ fun SpeedTestPanel(vm: ChatViewModel) {
             }
             "done" -> {
                 Big("Tuned for this phone")
-                Small("Restart the engine to use the new settings, and copy the report to send it to Hark.")
+                Small(s.tuneNote.ifEmpty { "The new settings are active. Copy the report to send it to Hark." })
                 Spacer(Modifier.height(8.dp))
                 SelectionContainer {
                     Text(s.tuneText, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = LocalGlint.current.text)

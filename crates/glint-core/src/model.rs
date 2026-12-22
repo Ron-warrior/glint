@@ -369,6 +369,18 @@ impl Model {
             rms_inplace(row, c.rms_eps);
         }
 
+        // RoPE sin/cos depends only on (position, frequency): compute it once per
+        // forward pass instead of per layer and per head (all heads share it).
+        let half = hd / 2;
+        let mut rope_tab = vec![0f32; t * half * 2];
+        for i in 0..t {
+            let pos = (pos0 + i) as f32;
+            for j in 0..half {
+                let f = (pos * self.inv_freq[j]) as f64;
+                rope_tab[(i * half + j) * 2] = f.sin() as f32;
+                rope_tab[(i * half + j) * 2 + 1] = f.cos() as f32;
+            }
+        }
         let mut h = vec![0f32; t * d];
         let mut qa = QAct::new();
         let mut q = vec![0f32; t * qd];
@@ -379,6 +391,9 @@ impl Model {
         let mut o = vec![0f32; t * d];
         let mut m1 = vec![0f32; t * c.inter];
         let mut m2 = vec![0f32; t * c.inter];
+        let qp = P(q.as_mut_ptr());
+        let kp = P(k.as_mut_ptr());
+        let rtp = P(rope_tab.as_ptr() as *mut f32);
 
         for l in 0..c.layers {
             let (_guard, w): (_, LayerW) = self.store.layer(l);
@@ -390,24 +405,27 @@ impl Model {
             matmul(&self.pool, &w.v, &qa, &mut v);
             matmul(&self.pool, &w.g, &qa, &mut g);
             let rope = c.rope_theta[l] > 0.0;
-            for i in 0..t {
-                let pos = (pos0 + i) as f32;
+            let (qs, eps) = (c.qk_scale_factor, c.rms_eps);
+            let (qp, kp, rtp) = (qp, kp, rtp);
+            self.pool.run(t, move |i| unsafe {
+                let qi = std::slice::from_raw_parts_mut(qp.get().add(i * qd), qd);
                 for hh in 0..nh {
-                    let s = &mut q[i * qd + hh * hd..i * qd + (hh + 1) * hd];
-                    rms_inplace(s, c.rms_eps);
-                    s.iter_mut().for_each(|v| *v *= c.qk_scale_factor);
+                    let s = &mut qi[hh * hd..(hh + 1) * hd];
+                    rms_inplace(s, eps);
+                    s.iter_mut().for_each(|v| *v *= qs);
                     if rope {
-                        self.rope(s, pos);
+                        rope_tab_apply(s, rtp.get().add(i * half * 2), half);
                     }
                 }
+                let ki = std::slice::from_raw_parts_mut(kp.get().add(i * kvd), kvd);
                 for hh in 0..nkv {
-                    let s = &mut k[i * kvd + hh * hd..i * kvd + (hh + 1) * hd];
-                    rms_inplace(s, c.rms_eps);
+                    let s = &mut ki[hh * hd..(hh + 1) * hd];
+                    rms_inplace(s, eps);
                     if rope {
-                        self.rope(s, pos);
+                        rope_tab_apply(s, rtp.get().add(i * half * 2), half);
                     }
                 }
-            }
+            });
             self.write_kv(&mut kv.layers[l], pos0, t, &k, &v);
             self.attention(&kv.layers[l], l, pos0, t, &q, &mut att);
             sigmoid_gate_par(&self.pool, &mut att, &g, t, qd);
@@ -477,16 +495,6 @@ impl Model {
         self.store.embed().row_f32(tok as usize, out);
     }
 
-    fn rope(&self, s: &mut [f32], pos: f32) {
-        let half = s.len() / 2;
-        for i in 0..half {
-            let f = (pos * self.inv_freq[i]) as f64;
-            let (sn, cs) = (f.sin() as f32, f.cos() as f32);
-            let (a, b) = (s[i], s[i + half]);
-            s[i] = a * cs - b * sn;
-            s[i + half] = b * cs + a * sn;
-        }
-    }
 
     fn write_kv(&self, lc: &mut LayerCache, pos0: usize, t: usize, k: &[f32], v: &[f32]) {
         let c = &self.cfg;
@@ -584,6 +592,20 @@ impl Model {
                 }
             }
         });
+    }
+}
+
+/// Apply the precomputed rotation table (sin, cos pairs) to one head.
+#[inline]
+fn rope_tab_apply(s: &mut [f32], tab: *const f32, half: usize) {
+    unsafe {
+        for j in 0..half {
+            let sn = *tab.add(2 * j);
+            let cs = *tab.add(2 * j + 1);
+            let (a, b) = (s[j], s[j + half]);
+            s[j] = a * cs - b * sn;
+            s[j + half] = b * cs + a * sn;
+        }
     }
 }
 

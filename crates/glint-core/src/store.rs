@@ -231,8 +231,37 @@ pub fn read_region(path_fd: i32, fallback_fd: i32, r: &Region, buf: &mut Aligned
 }
 
 impl Store {
-    pub fn open(path: &Path, budget: u64, ring: usize, mut log: impl FnMut(&str)) -> Result<Store, String> {
+    pub fn open(path: &Path, budget: u64, ring: usize, log: impl FnMut(&str)) -> Result<Store, String> {
         let header = format::read_header(path)?;
+        Store::build(path, header, budget, ring, log)
+    }
+
+    /// Stop the streamer and free all weight buffers (keeps the header and mmap).
+    fn close_stream(&mut self) {
+        if let Some(r) = self.ring.take() {
+            r.st.lock().unwrap().stop = true;
+            r.cv.notify_all();
+        }
+        if let Some(h) = self.prefetcher.take() {
+            let _ = h.join();
+        }
+        self.pinned.clear();
+        self.lm_head_buf = None;
+    }
+
+    /// Replace the residency plan in place (the speed test applies a new RAM
+    /// budget without restarting the engine). Old and new weights never share RAM.
+    pub fn rebuild(&mut self, path: &Path, budget: u64, ring: usize, log: impl FnMut(&str)) -> Result<(), String> {
+        self.close_stream();
+        let header = self.header.clone();
+        let wait = self.wait_ns.load(Ordering::Relaxed);
+        let mut fresh = Store::build(path, header, budget, ring, log)?;
+        fresh.wait_ns.store(wait, Ordering::Relaxed);
+        *self = fresh;
+        Ok(())
+    }
+
+    fn build(path: &Path, header: Header, budget: u64, ring: usize, mut log: impl FnMut(&str)) -> Result<Store, String> {
         let plan = make_plan(&header, budget, ring);
         log(&plan.describe());
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -395,12 +424,6 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if let Some(r) = &self.ring {
-            r.st.lock().unwrap().stop = true;
-            r.cv.notify_all();
-        }
-        if let Some(h) = self.prefetcher.take() {
-            let _ = h.join();
-        }
+        self.close_stream();
     }
 }
