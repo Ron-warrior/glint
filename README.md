@@ -1,5 +1,9 @@
 # glint
 
+[![build](https://github.com/Ron-warrior/glint/actions/workflows/build.yml/badge.svg)](https://github.com/Ron-warrior/glint/actions/workflows/build.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Ron-warrior/glint?label=release)](https://github.com/Ron-warrior/glint/releases)
+
 A from-scratch Rust inference engine and Android app for **Meta's Muse Glimmer 1.5 30B**,
 built for the **Xiaomi Poco F6 (12 GB) / Redmi Turbo 3** (Snapdragon 8s Gen 3, UFS 4.0).
 
