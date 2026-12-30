@@ -2,6 +2,7 @@
 //! `/v1/chat/completions` with SSE streaming, plus `/v1/status` for the app.
 
 use crate::{chat_options, load_engine, Opts};
+use ai_wire::{finish_reason, parse_max_tokens, parse_messages as parse_wire_messages, parse_stops, StopFilter, Usage};
 use glint_core::chat::{Event, Message};
 use glint_core::engine::{Engine, GenParams, Stats};
 use glint_core::sampler::SamplerCfg;
@@ -195,47 +196,12 @@ struct ChatReq {
     session: Option<String>,
 }
 
+/// Reads `messages` with the shared ai-wire parser and converts them to engine messages.
 fn parse_messages(req: &Value) -> Vec<Message> {
-    req["messages"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|m| Message {
-                    role: m["role"].as_str().unwrap_or("user").into(),
-                    content: match &m["content"] {
-                        Value::String(s) => s.clone(),
-                        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(""),
-                        _ => String::new(),
-                    },
-                    reasoning: m["reasoning_content"].as_str().or(m["reasoning"].as_str()).unwrap_or("").to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `stop` may be one string or an array of up to four strings. Empty ones are ignored.
-fn parse_stops(v: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    match v {
-        Value::String(s) => {
-            if !s.is_empty() {
-                out.push(s.clone());
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    if !s.is_empty() {
-                        out.push(s.to_string());
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out.truncate(16);
-    out
+    parse_wire_messages(req)
+        .into_iter()
+        .map(|m| Message { role: m.role, content: m.content, reasoning: m.reasoning })
+        .collect()
 }
 
 fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &SamplerCfg) -> Result<ChatReq, String> {
@@ -250,11 +216,7 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &Sampl
     if let Some(t) = req["top_p"].as_f64() {
         sampler.top_p = t as f32;
     }
-    let max_new = req["max_completion_tokens"]
-        .as_u64()
-        .or_else(|| req["max_tokens"].as_u64())
-        .unwrap_or(8192)
-        .max(1) as usize;
+    let max_new = parse_max_tokens(&req);
     Ok(ChatReq {
         msgs: parse_messages(&req),
         stream: req["stream"].as_bool().unwrap_or(false),
@@ -266,101 +228,13 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &Sampl
     })
 }
 
-/// Finds the first place any stop string begins in `text`.
-fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
-    stops.iter().filter_map(|stop| text.find(stop.as_str())).min()
-}
-
-/// Trims streamed answer text at the first stop sequence. Text that might be the
-/// start of a stop sequence is held back until the next piece arrives.
-struct StopFilter {
-    stops: Vec<String>,
-    pending: String,
-    out: String,
-    hit: bool,
-}
-
-impl StopFilter {
-    fn new(stops: &[String]) -> Self {
-        StopFilter {
-            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
-            pending: String::new(),
-            out: String::new(),
-            hit: false,
-        }
-    }
-
-    fn max_len(&self) -> usize {
-        self.stops.iter().map(|s| s.len()).max().unwrap_or(0)
-    }
-
-    fn hit(&self) -> bool {
-        self.hit
-    }
-
-    /// Everything emitted so far (the answer without the stop sequence).
-    fn text(&self) -> &str {
-        &self.out
-    }
-
-    /// Adds a piece of generated text and returns the part that is safe to send now.
-    fn push(&mut self, text: &str) -> String {
-        if self.hit {
-            return String::new();
-        }
-        self.pending.push_str(text);
-        if self.stops.is_empty() {
-            let emit = std::mem::take(&mut self.pending);
-            self.out.push_str(&emit);
-            return emit;
-        }
-        if let Some(pos) = earliest_stop(&self.pending, &self.stops) {
-            let emit = self.pending[..pos].to_string();
-            self.pending.clear();
-            self.hit = true;
-            self.out.push_str(&emit);
-            return emit;
-        }
-        let hold = self.max_len().saturating_sub(1);
-        if self.pending.len() <= hold {
-            return String::new();
-        }
-        let mut cut = self.pending.len() - hold;
-        while cut > 0 && !self.pending.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let emit: String = self.pending.drain(..cut).collect();
-        self.out.push_str(&emit);
-        emit
-    }
-
-    /// Flushes the held-back tail at the end of the reply.
-    fn finish(&mut self) -> String {
-        let tail = std::mem::take(&mut self.pending);
-        if !self.hit {
-            self.out.push_str(&tail);
-        }
-        tail
-    }
-}
-
 fn usage_json(stats: &Stats) -> Value {
-    json!({
-        "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.gen_tokens,
-        "total_tokens": stats.prompt_tokens + stats.gen_tokens,
-        "glint": {"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
+    let mut u = Usage::new(stats.prompt_tokens, stats.gen_tokens).to_json();
+    u["glint"] = json!({"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
                    "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted,
                    "per_pass": stats.per_pass(), "gen_s": stats.gen_secs, "fwd_s": stats.fwd_secs,
-                   "io_wait_s": stats.io_wait_secs, "draft_s": stats.draft_secs}
-    })
-}
-
-fn finish_reason(hit_stop: bool, gen_tokens: usize, max_new: usize) -> &'static str {
-    if hit_stop || gen_tokens < max_new {
-        "stop"
-    } else {
-        "length"
-    }
+                   "io_wait_s": stats.io_wait_secs, "draft_s": stats.draft_secs});
+    u
 }
 
 fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
@@ -459,14 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_accepts_a_string_or_a_list() {
-        assert_eq!(parse_stops(&json!("END")), vec!["END".to_string()]);
-        assert_eq!(parse_stops(&json!(["a", "", "b"])), vec!["a".to_string(), "b".to_string()]);
-        assert!(parse_stops(&json!(null)).is_empty());
-        assert!(parse_stops(&json!(5)).is_empty());
-    }
-
-    #[test]
     fn max_completion_tokens_is_used_when_given() {
         let r = parse(json!({"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 64, "max_tokens": 10})).unwrap();
         assert_eq!(r.max_new, 64);
@@ -504,64 +370,6 @@ mod tests {
     fn bad_json_is_rejected() {
         assert!(parse_chat_request(b"{nope", "high", &SamplerCfg::default()).is_err());
         assert!(parse_chat_request(b"[1,2]", "high", &SamplerCfg::default()).is_err());
-    }
-
-    #[test]
-    fn stop_filter_holds_back_partial_sequence() {
-        let mut f = StopFilter::new(&["END".to_string()]);
-        assert_eq!(f.push("hello EN"), "hello ");
-        assert!(!f.hit());
-        assert_eq!(f.push("D and more"), "");
-        assert!(f.hit());
-        assert_eq!(f.text(), "hello ");
-        assert_eq!(f.push("later"), "");
-        assert_eq!(f.text(), "hello ");
-    }
-
-    #[test]
-    fn stop_filter_flushes_tail_when_no_stop_hits() {
-        let mut f = StopFilter::new(&["END".to_string()]);
-        // Only the last two characters can be the start of "END", so "a" goes out at once.
-        assert_eq!(f.push("abc"), "a");
-        assert!(!f.hit());
-        assert_eq!(f.finish(), "bc");
-        assert_eq!(f.text(), "abc");
-    }
-
-    #[test]
-    fn stop_filter_passes_text_when_no_stop_configured() {
-        let mut f = StopFilter::new(&[]);
-        assert_eq!(f.push("abc"), "abc");
-        assert_eq!(f.push("def"), "def");
-        assert_eq!(f.text(), "abcdef");
-    }
-
-    #[test]
-    fn stop_filter_uses_the_earliest_sequence() {
-        let stops = vec!["ZZ".to_string(), "bc".to_string()];
-        let mut f = StopFilter::new(&stops);
-        assert_eq!(f.push("abcZZ"), "a");
-        assert!(f.hit());
-        assert_eq!(f.text(), "a");
-    }
-
-    #[test]
-    fn stop_filter_handles_multi_byte_text() {
-        let stops = vec!["é!".to_string()];
-        let mut f = StopFilter::new(&stops);
-        let first = f.push("café");
-        assert!(!f.hit());
-        assert_eq!(first, "caf");
-        assert_eq!(f.push("!"), "");
-        assert!(f.hit());
-        assert_eq!(f.text(), "caf");
-    }
-
-    #[test]
-    fn finish_reason_is_length_only_at_the_limit() {
-        assert_eq!(finish_reason(false, 100, 100), "length");
-        assert_eq!(finish_reason(false, 99, 100), "stop");
-        assert_eq!(finish_reason(true, 100, 100), "stop");
     }
 
     #[test]

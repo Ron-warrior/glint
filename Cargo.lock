@@ -12,6 +12,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-wire"
+version = "0.1.0"
+source = "git+https://github.com/Ron-warrior/ai-wire?rev=4d8f37915b0ac49fda35d9cd6c04b77a65715878#4d8f37915b0ac49fda35d9cd6c04b77a65715878"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -41,6 +49,7 @@ dependencies = [
 name = "glint"
 version = "0.3.5"
 dependencies = [
+ "ai-wire",
  "glint-core",
  "serde_json",
 ]

@@ -145,7 +145,9 @@ Both model repositories are public and not gated at the time of writing.
    `max_completion_tokens` as an alias for `max_tokens`, `reasoning_effort`,
    `temperature` and `top_p`. Usage includes `total_tokens`, and `finish_reason`
    is `length` at the token limit and `stop` otherwise. The request parser and
-   stop handling have unit tests (`cargo test -p glint`).
+   stop handling have unit tests (`cargo test -p glint`). The shared wire layer
+   (messages, stops, stop filter, finish reason, usage, SSE decoder) comes from
+   [`ai-wire`](https://github.com/Ron-warrior/ai-wire), which rusk uses too.
 
 Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 `GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with
