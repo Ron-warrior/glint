@@ -4,6 +4,21 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Release signing comes from the environment, never from this repository.
+// GLINT_KEYSTORE_FILE is the path to a PKCS12 keystore; GLINT_KEYSTORE_PASSWORD
+// and GLINT_KEY_PASSWORD are required too, and GLINT_KEY_ALIAS defaults to
+// "glint". When those variables are missing the release build type falls back
+// to the built-in debug signing config, so local and CI builds still work
+// without the key. Never commit a keystore or its passwords.
+val releaseKeyStorePath = System.getenv("GLINT_KEYSTORE_FILE")
+val releaseKeyStorePassword = System.getenv("GLINT_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("GLINT_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "glint"
+val releaseKeyPassword = System.getenv("GLINT_KEY_PASSWORD")
+val releaseKeyStoreFile = releaseKeyStorePath?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val hasReleaseKey = releaseKeyStoreFile?.isFile == true &&
+    !releaseKeyStorePassword.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
     namespace = "ai.glint.app"
     compileSdk = 35
@@ -11,24 +26,29 @@ android {
         applicationId = "ai.glint.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.3.4"
+        versionCode = 8
+        versionName = "0.3.5"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
-        create("release") {
-            // Fixed release key in the repo so every build has the same signature
-            // and new versions install as upgrades over old ones.
-            storeFile = rootProject.file("keystore/glint-release.p12")
-            storePassword = ""
-            keyAlias = "glint"
-            keyPassword = ""
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = releaseKeyStoreFile
+                storePassword = releaseKeyStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            // Sign with the release key when configured, otherwise use debug.
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {

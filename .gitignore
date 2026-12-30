@@ -8,6 +8,10 @@ android/app/build/
 android/.kotlin/
 android/local.properties
 android/app/src/main/jniLibs/
+android/keystore/
+*.p12
+*.jks
+*.keystore
 .idea/
 *.iml
 __pycache__/

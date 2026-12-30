@@ -24,12 +24,24 @@ Android builds: CI (`.github/workflows/build.yml`) runs two jobs. `engine`
 (Ubuntu arm64) runs the tests, cross-compiles the engine for `arm64-v8a`
 (bionic, so it can load the vendor OpenCL driver) and builds the static musl
 fallback; `apk` (Ubuntu x86_64) puts the bionic binary into `jniLibs` and builds
-the APK. A local APK build needs Android SDK platform 35, JDK 17, NDK r27c and
-Gradle 8.11.1 (`cd android && gradle assembleRelease`). The repository has no
-Gradle wrapper: install Gradle 8.11.1 yourself, or generate and commit a wrapper
-with `gradle wrapper --gradle-version 8.11.1`. The Rust targets
-`aarch64-linux-android` and `aarch64-unknown-linux-musl` are needed for the
-engines.
+the APK. When the repository signing secrets are available, `apk` signs the
+release APK and checks it with `apksigner`; without them Gradle falls back to
+debug signing, so forks and local builds work without any key.
+`.github/workflows/release.yml` repeats the tests, engine builds and signed APK
+on a `v*` tag (or manual dispatch), checks the signature and uploads
+`glint-<version>-release.apk` to the GitHub release with notes from
+`.github/release-notes/<tag>.md` when that file exists. A local APK build needs
+Android SDK platform 35, JDK 17, NDK r27c and Gradle 8.11.1
+(`cd android && gradle assembleRelease`). The repository has no Gradle wrapper:
+install Gradle 8.11.1 yourself, or generate and commit a wrapper with
+`gradle wrapper --gradle-version 8.11.1`. The Rust targets `aarch64-linux-android`
+and `aarch64-unknown-linux-musl` are needed for the engines.
+
+Release signing (maintainers only): export `GLINT_KEYSTORE_FILE` (path to a
+PKCS12 keystore outside the repository), `GLINT_KEYSTORE_PASSWORD`,
+`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` before `gradle assembleRelease`.
+Without them the release build type uses the debug key. The release keystore
+and its passwords live only in GitHub Actions secrets (see `SECURITY.md`).
 
 `tools/reference.py` needs Python 3 and NumPy (`pip install numpy`); the
 repository has no `requirements.txt`.
@@ -40,8 +52,9 @@ repository has no `requirements.txt`.
 - Comments explain why, not what. Match the existing style in the file you touch.
 - Every number in a README or commit message carries the command that produced
   it.
-- Do not add new keystores or signing keys, and do not commit APKs, `.glint`
-  files, `glint-tune.json`, built engines under `jniLibs`, or anything under
-  `target/`. `android/keystore/glint-release.p12` is a known problem kept only
-  so current installs can update; see `SECURITY.md`. A public release needs a
-  new key kept outside the repository.
+- Never add a keystore, signing key or password to the repository, git history,
+  logs or code. Release signing uses the GitHub Actions secrets described in
+  `SECURITY.md`; local builds without the `GLINT_KEYSTORE_*` environment
+  variables get a debug-signed release APK. `android/keystore/` is ignored. Do
+  not commit APKs, `.glint` files, `glint-tune.json`, built engines under
+  `jniLibs`, or anything under `target/`.

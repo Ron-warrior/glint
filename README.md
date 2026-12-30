@@ -9,7 +9,7 @@ built for the **Xiaomi Poco F6 (12 GB) / Redmi Turbo 3** (Snapdragon 8s Gen 3, U
 It keeps Meta's quantization-aware-trained INT4 weights, stores the text model in a
 14.4 GB `.glint` file, and streams from flash the layers that do not fit in RAM.
 
-## Status (v0.3.4)
+## Status (v0.3.5)
 
 **In the tree**
 
@@ -21,19 +21,23 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
   `logits`. Four `glint-core` unit tests (`cargo test --release -p glint-core`).
 - Android app (Kotlin/Compose, minSdk 29, targetSdk 35): setup/download screen, chats
   with saved history, thinking levels, Home panels (speed test, RAM plan, phone setup,
-  privacy), foreground engine service. Releases up to v0.3.4 are published APKs.
+  privacy), foreground engine service. Releases up to v0.3.5 are published APKs.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
   cross-compiles the engines (bionic for Android, static musl fallback); a second job
   on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its
-  signature.
+  signature. The APK is signed with the release key when the signing secrets are
+  present and falls back to debug signing otherwise. `release.yml` repeats the build
+  on a `v*` tag (or manual dispatch) and publishes the signed APK with the release.
 
 **Not done, or limited**
 
 - The vision encoder is not implemented and not run. The NPU is not used (`glint diag`
   reports why).
-- The release APK is signed with a keystore committed to this repository. Anyone with
-  the repository can sign an APK that Android accepts as an update for this package.
-  The app is not ready for a public release or Play; see [SECURITY.md](SECURITY.md).
+- Release APKs are signed by CI with a private key kept outside the repository, in
+  GitHub Actions secrets. The signing key changed in v0.3.5: builds up to v0.3.4 were
+  signed with a key that was public in the repository and must not be trusted, and
+  users with an old build must uninstall it first. The app is still for sideloading
+  only and is not Play-ready; see [SECURITY.md](SECURITY.md).
 - `glint serve` has no authentication. It binds `127.0.0.1` by default; do not expose it
   with `--host` on an untrusted network.
 - No benchmark numbers, speedup numbers or model-quality scores are published in this
@@ -152,9 +156,13 @@ Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 - `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
   foreground service, model downloader, HTTP client, chat store.
 - `tools/reference.py` — independent NumPy reference for the text forward pass.
-- `.github/workflows/` — `build.yml` (engines + APK), `release.yml` (attach the APK
-  from a successful build run to a release tag), `publish.yml` (manual workflow that
-  can sync a source tarball/tag and upload an APK by URL with a SHA-256 check).
+- `.github/workflows/` — `build.yml` (engines + APK; signs with the release key when
+  the secrets are set, debug signing otherwise), `release.yml` (tests, engines and
+  signed APK on a `v*` tag or manual dispatch, then creates/updates the GitHub release
+  with `glint-<version>-release.apk` and notes from `.github/release-notes/<tag>.md`),
+  `publish.yml` (manual fallback that can sync a source tarball/tag and upload an APK
+  by URL with a SHA-256 check), and `.github/release-notes/` (release notes templates
+  with `@APK_SIZE@` and `@APK_SHA256@` placeholders filled by `release.yml`).
 
 ## Requirements and build
 
@@ -222,6 +230,7 @@ mkdir -p android/app/src/main/jniLibs/arm64-v8a
 cp target/aarch64-linux-android/release/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
 
 # 4. Build the APK (ANDROID_HOME must point at the SDK):
+#    Without GLINT_KEYSTORE_* env vars this is debug-signed; see Signing.
 cd android && gradle assembleRelease
 # APK: android/app/build/outputs/apk/release/app-release.apk
 ```
@@ -233,19 +242,41 @@ It uploads artifact `engine` (`glint-android`, `glint-musl`) and artifact `glint
 
 ### Signing
 
-The release build type uses `android/keystore/glint-release.p12` (alias `glint`; the
-store and key passwords are in `android/app/build.gradle.kts`). That keystore and its
-password are in this repository, so anyone with the repository can sign an APK that
-Android accepts as an update for `ai.glint.app`. The release APK is suitable for
-sideloading only and is **not Play-ready**. A public release needs a new keystore kept
-out of the repository and a key rotation (existing installs cannot update across a
-signing-key change; they must uninstall or move to a new application ID). See
-[SECURITY.md](SECURITY.md).
+Release APKs from v0.3.5 on are signed with an RSA 4096-bit key (alias `glint`;
+self-signed certificate `CN=Glint, OU=Android, O=Glint, C=US`, valid until
+2056-12-22; SHA-256 fingerprint
+`9A:06:30:2F:72:0B:AA:40:F7:A7:F5:54:B9:D1:16:90:17:8B:C9:18:2B:1B:56:F9:2E:19:54:A1:91:8F:3A:33`).
+The keystore and its passwords are not in this repository or its git history.
+They live only as GitHub Actions repository secrets on `Ron-warrior/glint`:
+`GLINT_KEYSTORE_BASE64` (base64 of the PKCS12 keystore), `GLINT_KEYSTORE_PASSWORD`,
+`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD`.
 
-`release.yml` downloads the `glint` artifact from a successful `build.yml` run at the
-chosen tag and attaches `glint-<version>-release.apk` to the release. `publish.yml` is
-the manual workflow used for the v0.3.x releases: it can sync a source tarball and tag
-and upload a locally built APK by URL after checking its SHA-256.
+CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file on the runner outside the
+repository and passes `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`,
+`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` to Gradle as environment variables.
+`build.yml` and `release.yml` both sign the APK this way and verify it with
+`apksigner verify --print-certs` before uploading it. When the variables are
+missing (local build, fork without secrets), the release build type falls back to
+debug signing. To sign a local release build, export those four variables and point
+`GLINT_KEYSTORE_FILE` at a keystore outside the repository. The release APK is still
+for sideloading only and is **not Play-ready**.
+
+The old keystore `android/keystore/glint-release.p12` and its password were public
+in this repository up to v0.3.4 and were removed from the working tree and from all
+branches and tags (rewritten history, force-pushed). Removing it does not revoke the
+old key: APKs up to v0.3.4 must not be trusted or installed. Android cannot update an
+app across a signing-key change, so anyone with an old build must uninstall it before
+installing v0.3.5 (uninstalling also deletes the app's private data, including a
+downloaded model). A later key rotation follows the same steps: new key outside the
+repo, update the four secrets, bump the version, and state in the release notes that
+the key changed. See [SECURITY.md](SECURITY.md).
+
+`release.yml` builds the tests, both engines and the signed APK on a `v*` tag push
+(or manual dispatch), verifies the signature, computes the APK size and SHA-256, fills
+them into `.github/release-notes/<tag>.md` if that file exists, creates the release
+(if it is missing) and uploads `glint-<version>-release.apk`. `publish.yml` remains
+as a manual fallback that can sync a source tarball and tag and upload a locally
+built APK by URL after checking its SHA-256.
 
 ### On the phone
 

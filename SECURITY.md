@@ -9,37 +9,91 @@ and what an attacker gains.
 
 ## Supported versions
 
-Only the latest release receives fixes.
+Only the latest release receives fixes. v0.3.5 is the first release signed with
+the new release key.
 
-## The release signing key is in the repository
+## Release signing key
 
-`android/keystore/glint-release.p12` is committed to this repository, and its
-store and key passwords are in `android/app/build.gradle.kts`. The release APKs
-are signed with that key.
+### Current key (v0.3.5 and later)
 
-Anyone who has the repository can therefore build and sign an APK with the same
-certificate. Android only checks that an update is signed by the same certificate
-as the installed app, so the phone accepts such an APK as a normal update for
-`ai.glint.app`, with the same access to the app's data. Treat the release key as
-public and compromised: it protects nothing.
+Release APKs are signed with a new RSA 4096-bit key (alias `glint`; self-signed
+certificate `CN=Glint, OU=Android, O=Glint, C=US`, valid 2026-12-30 to
+2056-12-22, SHA-256 fingerprint
+`9A:06:30:2F:72:0B:AA:40:F7:A7:F5:54:B9:D1:16:90:17:8B:C9:18:2B:1B:56:F9:2E:19:54:A1:91:8F:3A:33`).
 
-The keystore is still in the repository so existing installs can update in place.
-It makes the current APK usable for sideloading, not for a public release or a
-store listing.
+The keystore and its passwords are not in this repository and not in its git
+history. They are stored only as GitHub Actions repository secrets on
+`Ron-warrior/glint`:
 
-Before a public release, the project needs to:
+| Secret | Contents |
+| --- | --- |
+| `GLINT_KEYSTORE_BASE64` | Base64-encoded PKCS12 keystore |
+| `GLINT_KEYSTORE_PASSWORD` | Keystore password |
+| `GLINT_KEY_ALIAS` | Key alias (`glint`) |
+| `GLINT_KEY_PASSWORD` | Key password |
 
-- create a new signing key and keep it out of the repository, CI logs and build
-  artifacts,
-- rotate the key: Android cannot update an app across a change of signing key, so
-  existing installs must uninstall the old build first or move to a new
-  application ID,
-- remove the old keystore and its passwords from the repository. Removing it
-  does not revoke the old key: an APK signed with the old key is still accepted
-  as an update by any install that trusts it.
+CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file on the runner, outside
+the repository, and exports the four values as environment variables
+(`GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS`,
+`GLINT_KEY_PASSWORD`) for Gradle. It verifies the APK with
+`apksigner verify --print-certs` before uploading it. The keystore is never put
+in the repository, workflow artifacts or release assets. When these variables
+are missing, the Gradle release build type falls back to debug signing so local
+builds and forks still work; those APKs are not release builds.
 
-Until then, check where an APK came from, and build from source if you need to
-trust it.
+To check the certificate of a downloaded APK:
+
+```sh
+apksigner verify --print-certs glint-0.3.5-release.apk
+# The certificate SHA-256 digest must match the fingerprint above.
+```
+
+### Key rotation and loss
+
+Android accepts an update only when it is signed with the same certificate as
+the installed app. A new signing key therefore always breaks in-place updates:
+users must uninstall the old app first (which deletes the app's private data,
+including model files the app downloaded) or the project must change the
+application ID.
+
+If the key is compromised, lost or must be replaced:
+
+1. Generate a new RSA 4096-bit keystore outside the repository (for example
+   with `keytool`), with a long validity and a strong random password.
+2. Update all four GitHub Actions secrets (`GLINT_KEYSTORE_BASE64`,
+   `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS`, `GLINT_KEY_PASSWORD`).
+3. Bump `versionName` and `versionCode` in `android/app/build.gradle.kts`, push
+   a new tag, and let `release.yml` build and sign the APK.
+4. Say in the release notes that the signing key changed, so users must
+   uninstall the old app before installing the new build.
+5. Delete the old secrets from the repository and the old keystore from
+   wherever it was stored. If it was ever committed, rewrite history as well.
+
+### Old builds (up to v0.3.4) and the removed key
+
+`android/keystore/glint-release.p12` and its password were committed to this
+repository from v0.2.0. The file and the password string have been removed from
+the working tree and from all branches and tags, and the rewritten history has
+been force-pushed. The old key is permanently public: anyone who cloned or
+downloaded the repository may still have a copy, and removing it from history
+does not revoke it. An APK signed with the old key is still accepted as an
+update by any phone that has a build signed with that key.
+
+What this means:
+
+- **Do not install release APKs up to v0.3.4.** Treat them as untrusted:
+  anyone can build an APK signed with a key Android accepts as an update for
+  `ai.glint.app`. Old release assets stay on GitHub for history but are not
+  safe to use.
+- **If a build up to v0.3.4 is installed, uninstall it first.** v0.3.5 is
+  signed with the new key; Android refuses to install it over an old build
+  until the old app is removed. Uninstalling also deletes the app's private
+  files, including a downloaded model, so plan for that before you do it.
+- **Install v0.3.5 or later, or build from source**, and check the certificate
+  fingerprint shown above.
+- Old commits and objects may stay in GitHub's caches or stay reachable by
+  their old commit URLs for some time even though no branch or tag points to
+  them. Do not trust old archives or forks as a source of release builds.
 
 ## Notes on the design
 
@@ -51,3 +105,6 @@ trust it.
   files or shell access beyond its API are in scope.
 - The engine is plain file parsing of untrusted `.glint` files and tokenizer
   data. Crashes, out-of-bounds reads or memory-safety bugs there are in scope.
+- Release signing secrets belong only in GitHub Actions secrets. Never paste
+  them into issues, logs or pull requests. Reports about leaked or misused
+  release credentials are in scope.

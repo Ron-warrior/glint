@@ -1,30 +1,170 @@
 name: release
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag that gets the built APK
+        description: Release tag to build, sign and publish
         required: true
-        default: v0.3.4
+        default: v0.3.5
 permissions:
   contents: write
   actions: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
+  engine:
+    runs-on: ubuntu-24.04-arm        # native arm64 runner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-linux-android,aarch64-unknown-linux-musl" }
+      - name: Tests
+        run: cargo test --release -p glint-core
+      - name: Engine for Android (bionic, so it can load the Adreno OpenCL driver)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld unzip
+          curl -sL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q ndk.zip "android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*" \
+            "android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/*/lib/linux/aarch64/*" -d "$RUNNER_TEMP/ndk"
+          N="$RUNNER_TEMP/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64"
+          RT=$(ls -d $N/lib/clang/*/lib/linux/aarch64)
+          printf '#!/bin/sh\nexec clang --target=aarch64-linux-android29 --sysroot=%s/sysroot -fuse-ld=lld -L%s "$@"\n' "$N" "$RT" > "$RUNNER_TEMP/android-clang"
+          chmod +x "$RUNNER_TEMP/android-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$RUNNER_TEMP/android-clang"
+          export CC_aarch64_linux_android="$RUNNER_TEMP/android-clang"
+          cargo build --release --target aarch64-linux-android
+      - name: Engine (static fallback for Termux / adb shell)
+        run: cargo build --release --target aarch64-unknown-linux-musl
+      - name: Stage engines
+        run: |
+          mkdir -p stage
+          cp target/aarch64-linux-android/release/glint stage/glint-android
+          cp target/aarch64-unknown-linux-musl/release/glint stage/glint-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          if-no-files-found: error
+          path: stage/
+  apk:
+    needs: engine
+    runs-on: ubuntu-24.04            # AGP downloads an x86_64 aapt2; Google ships no arm64 build
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: dist
+      - name: Put the bionic engine in jniLibs
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp dist/glint-android android/app/src/main/jniLibs/arm64-v8a/libglint.so
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v4
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.11.1" }
+      - name: Decode signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GLINT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.GLINT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Release signing secrets are not set in this repository; refusing to publish an unsigned release."
+            exit 1
+          fi
+          if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "::error::GLINT_KEYSTORE_BASE64 is set but GLINT_KEYSTORE_PASSWORD, GLINT_KEY_ALIAS or GLINT_KEY_PASSWORD is empty."
+            exit 1
+          fi
+          umask 077
+          KEYSTORE_FILE="$RUNNER_TEMP/glint-release.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          {
+            echo "GLINT_KEYSTORE_FILE=$KEYSTORE_FILE"
+            echo "GLINT_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "GLINT_KEY_ALIAS=$KEY_ALIAS"
+            echo "GLINT_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+      - name: APK
+        working-directory: android
+        run: gradle assembleRelease
+      - name: Check APK signature
+        working-directory: android
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          BT=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.txt"
+          grep -q '^Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/apksigner.txt"
+          got=$(grep '^Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/apksigner.txt" | head -n 1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          expected=9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
+          if [ "$got" != "$expected" ]; then
+            echo "::error::APK signer certificate mismatch: got $got, expected $expected"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glint
+          if-no-files-found: error
+          path: android/app/build/outputs/apk/release/app-release.apk
   publish:
+    needs: apk
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Attach the built APK to the release
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: glint
+          path: dist
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           version=$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)
-          sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')
-          run=$(gh run list --workflow build.yml --commit "$sha" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          test -n "$run"
-          gh run download "$run" --name glint --dir dist
-          cp dist/android/app/build/outputs/apk/release/app-release.apk "glint-${version}-release.apk"
-          sha256sum "glint-${version}-release.apk"
-          gh release upload "$TAG" "glint-${version}-release.apk" --clobber
+          apk=$(find dist -name '*.apk' -type f | head -n 1)
+          test -n "$apk"
+          asset="glint-${version}-release.apk"
+          cp "$apk" "$asset"
+          size=$(stat -c %s "$asset")
+          sha=$(sha256sum "$asset" | cut -d' ' -f1)
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [ -f ".github/release-notes/${TAG}.md" ]; then
+            sed -e "s/@APK_SIZE@/${size}/g" -e "s/@APK_SHA256@/${sha}/g" ".github/release-notes/${TAG}.md" > "$notes"
+          else
+            {
+              echo "## Glint ${TAG}"
+              echo ""
+              echo "- APK: \`${asset}\`"
+              echo "- Size: ${size} bytes"
+              echo "- SHA-256: \`${sha}\`"
+              echo ""
+              echo "Built and signed in GitHub Actions with the release signing key."
+            } > "$notes"
+          fi
+          {
+            echo "### Release ${TAG}"
+            echo ""
+            echo "- Asset: \`${asset}\`"
+            echo "- Size: ${size} bytes"
+            echo "- SHA-256: \`${sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$asset" --clobber
+          else
+            gh release create "$TAG" "$asset" --title "Glint ${TAG}" --notes-file "$notes"
+          fi
