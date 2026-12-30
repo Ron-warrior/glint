@@ -93,7 +93,17 @@ jobs:
           APK=app/build/outputs/apk/release/app-release.apk
           BT=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.txt"
-          grep -q '^Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/apksigner.txt"
+          # Newer apksigner prints "V2 Signer: certificate SHA-256 digest: ..."; older
+          # builds print "Signer #1 certificate SHA-256 digest: ...".
+          digest=$(grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/apksigner.txt" | head -n 1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          test -n "$digest"
+          if [ -n "${GLINT_KEYSTORE_FILE:-}" ]; then
+            expected=9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
+            if [ "$digest" != "$expected" ]; then
+              echo "::error::APK signer certificate mismatch: got $digest, expected $expected"
+              exit 1
+            fi
+          fi
           ls -l "$APK"
           SIZE=$(stat -c %s "$APK")
           SHA=$(sha256sum "$APK" | cut -d' ' -f1)
