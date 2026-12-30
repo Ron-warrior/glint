@@ -54,5 +54,21 @@ class ChatStore(ctx: Context) {
 
     companion object {
         fun newId() = "c" + System.currentTimeMillis().toString(36)
+
+        /**
+         * The chat as plain Markdown, for the Android share sheet.
+         *
+         * The reasoning text and the stats line stay out: they are engine detail,
+         * and a sent chat should read like the conversation the user had.
+         */
+        fun toMarkdown(messages: List<Msg>): String {
+            val title = messages.firstOrNull { it.role == "user" }?.text
+                ?.lineSequence()?.firstOrNull()?.take(60) ?: "Glint chat"
+            val body = messages.mapNotNull { m ->
+                val text = m.text.trim()
+                if (text.isEmpty()) null else if (m.role == "user") "**You**\n$text" else "**Glint**\n$text"
+            }.joinToString("\n\n")
+            return if (body.isEmpty()) "" else "# $title\n\n$body\n"
+        }
     }
 }

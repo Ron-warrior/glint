@@ -20,8 +20,9 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
   `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `kbench`, `tokenize`,
   `logits`. Four `glint-core` unit tests (`cargo test --release -p glint-core`).
 - Android app (Kotlin/Compose, minSdk 29, targetSdk 35): setup/download screen, chats
-  with saved history, thinking levels, Home panels (speed test, RAM plan, phone setup,
-  privacy), foreground engine service. Releases up to v0.3.5 are published APKs.
+  with saved history, share a chat as Markdown through the Android share sheet,
+  thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
+  foreground engine service. Releases up to v0.3.5 are published APKs.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
   cross-compiles the engines (bionic for Android, static musl fallback); a second job
   on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its

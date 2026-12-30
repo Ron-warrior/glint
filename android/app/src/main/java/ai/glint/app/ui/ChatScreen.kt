@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.AnnotatedString
@@ -43,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import android.content.Intent
 import ai.glint.app.ChatViewModel
 import ai.glint.app.Msg
 
@@ -184,6 +186,29 @@ private fun TopBar(vm: ChatViewModel, onMenu: () -> Unit) {
             }
         }
         IconButton(onClick = { vm.newChat() }) { Icon(Icons.Outlined.EditNote, "New chat", tint = g.text) }
+        var more by remember { mutableStateOf(false) }
+        val ctx = LocalContext.current
+        Box {
+            IconButton(onClick = { more = true }) { Icon(Icons.Outlined.MoreVert, "More", tint = g.text) }
+            DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                DropdownMenuItem(
+                    text = { Text("Share chat") },
+                    leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                    enabled = vm.messages.isNotEmpty(),
+                    onClick = {
+                        more = false
+                        val text = vm.shareText()
+                        if (text.isNotEmpty()) {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, text)
+                            }
+                            ctx.startActivity(Intent.createChooser(send, "Share chat"))
+                        }
+                    }
+                )
+            }
+        }
     }
     HorizontalDivider(color = g.hairline, thickness = 0.5.dp)
 }

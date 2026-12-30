@@ -161,6 +161,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { GlintClient.cancel() }
     }
 
+    /** The current chat as Markdown for the share sheet; empty when there is nothing to share. */
+    fun shareText(): String = ChatStore.toMarkdown(messages)
+
     fun newChat() {
         if (busy) stop()
         if (messages.isNotEmpty()) persist()
