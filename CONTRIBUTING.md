@@ -13,7 +13,7 @@ Issues and pull requests are welcome.
 ## Before you open a pull request
 
 ```sh
-cargo test --release -p glint-core
+cargo test --release -p glint-core -p glint
 cargo build --release --workspace
 ```
 
@@ -23,25 +23,37 @@ which reference command you ran (`tools/reference.py`) and the measured error.
 Android builds: CI (`.github/workflows/build.yml`) runs two jobs. `engine`
 (Ubuntu arm64) runs the tests, cross-compiles the engine for `arm64-v8a`
 (bionic, so it can load the vendor OpenCL driver) and builds the static musl
-fallback; `apk` (Ubuntu x86_64) puts the bionic binary into `jniLibs` and builds
-the APK. When the repository signing secrets are available, `apk` signs the
-release APK and checks it with `apksigner`; without them Gradle falls back to
-debug signing, so forks and local builds work without any key.
-`.github/workflows/release.yml` repeats the tests, engine builds and signed APK
-on a `v*` tag (or manual dispatch), checks the signature and uploads
-`glint-<version>-release.apk` to the GitHub release with notes from
-`.github/release-notes/<tag>.md` when that file exists. A local APK build needs
-Android SDK platform 35, JDK 17, NDK r27c and Gradle 8.11.1
-(`cd android && gradle assembleRelease`). The repository has no Gradle wrapper:
-install Gradle 8.11.1 yourself, or generate and commit a wrapper with
-`gradle wrapper --gradle-version 8.11.1`. The Rust targets `aarch64-linux-android`
-and `aarch64-unknown-linux-musl` are needed for the engines.
+fallback; `apk` (Ubuntu x86_64) builds the APK with `scripts/apk-build.sh` (the
+shared android-kit script, with the engine from the `engine` job) and checks it
+with `apksigner`. When the repository signing secrets are available it signs the
+release APK; without them Gradle falls back to debug signing, so forks and local
+builds work without any key. `.github/workflows/release.yml` repeats the tests,
+engine builds and signed APK on a `v*` tag (or manual dispatch), checks the
+signature and publishes `glint-<version>.apk` with `scripts/apk-publish.sh` and
+notes from `.github/release-notes/<tag>.md` when that file exists (v0.3.5 and
+earlier used `glint-<version>-release.apk`). A local APK build needs Android SDK
+platform 35, JDK 17, NDK r27c and Gradle 8.11.1:
+
+```sh
+bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint --api 29
+bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
+```
+
+The version comes from `android/app/build.gradle.kts`
+(`scripts/version.sh name android/app/build.gradle.kts`); see `README.md` for the
+options and environment variables. The repository has no Gradle wrapper: install
+Gradle 8.11.1 yourself, or generate and commit a wrapper with
+`gradle wrapper --gradle-version 8.11.1` (the script uses `./gradlew` when it
+exists and `gradle` otherwise). The Rust targets `aarch64-linux-android` and
+`aarch64-unknown-linux-musl` are needed for the engines.
 
 Release signing (maintainers only): export `GLINT_KEYSTORE_FILE` (path to a
 PKCS12 keystore outside the repository), `GLINT_KEYSTORE_PASSWORD`,
-`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` before `gradle assembleRelease`.
-Without them the release build type uses the debug key. The release keystore
-and its passwords live only in GitHub Actions secrets (see `SECURITY.md`).
+`GLINT_KEY_ALIAS` (optional, default `glint`) and `GLINT_KEY_PASSWORD` before
+`scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29`.
+Without them the release build type uses the debug key. The release keystore and its passwords live only in
+GitHub Actions secrets (see `SECURITY.md`); never put them in the repository, logs
+or scripts.
 
 `tools/reference.py` needs Python 3 and NumPy (`pip install numpy`); the
 repository has no `requirements.txt`.

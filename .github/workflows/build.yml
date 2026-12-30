@@ -14,6 +14,8 @@ jobs:
         with: { targets: "aarch64-linux-android,aarch64-unknown-linux-musl" }
       - name: Tests
         run: cargo test --release -p glint-core -p glint
+      - name: Build script selftest
+        run: bash scripts/selftest.sh
       - name: Engine for Android (bionic, so it can load the Adreno OpenCL driver)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq clang lld unzip
@@ -48,10 +50,6 @@ jobs:
         with:
           name: engine
           path: dist
-      - name: Put the bionic engine in jniLibs
-        run: |
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp dist/glint-android android/app/src/main/jniLibs/arm64-v8a/libglint.so
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: android-actions/setup-android@v4
@@ -84,8 +82,7 @@ jobs:
             echo "GLINT_KEY_PASSWORD=$KEY_PASSWORD"
           } >> "$GITHUB_ENV"
       - name: APK
-        working-directory: android
-        run: gradle assembleRelease
+        run: bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
       - name: Check APK signature
         working-directory: android
         run: |
@@ -118,6 +115,6 @@ jobs:
           name: glint
           if-no-files-found: error
           path: |
-            android/app/build/outputs/apk/release/*.apk
+            dist/glint-*.apk
             dist/glint-android
             dist/glint-musl

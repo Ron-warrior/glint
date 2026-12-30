@@ -101,10 +101,30 @@ fn reason_phrase(code: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        401 => "Unauthorized",
         409 => "Conflict",
         503 => "Service Unavailable",
         _ => "OK",
     }
+}
+
+/// Compare two byte strings without stopping at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+/// True when the Authorization header is `Bearer <token>` (scheme case-insensitive).
+fn auth_ok(header: Option<&str>, token: &str) -> bool {
+    let Some(h) = header else { return false };
+    let Some((scheme, value)) = h.trim().split_once(' ') else { return false };
+    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(value.trim().as_bytes(), token.as_bytes())
 }
 
 fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
@@ -117,6 +137,24 @@ fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
     )
 }
 
+fn respond_unauthorized(c: &mut TcpStream) -> std::io::Result<()> {
+    let body = json!({
+        "error": {
+            "message": "Missing or incorrect API key. Send 'Authorization: Bearer <token>'.",
+            "type": "invalid_request_error",
+            "param": null,
+            "code": "invalid_api_key"
+        }
+    })
+    .to_string();
+    write!(
+        c,
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: Bearer\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
 fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     let st: &State = &sta;
     let mut r = BufReader::new(c.try_clone()?);
@@ -126,6 +164,7 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
     let mut len = 0usize;
+    let mut auth: Option<String> = None;
     loop {
         let mut h = String::new();
         r.read_line(&mut h)?;
@@ -136,7 +175,18 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
         if let Some((k, v)) = h.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_string());
             }
+        }
+    }
+    // When a token is configured, every /v1/* request (and the /status alias)
+    // needs it, whatever the method. Only /health stays open. The token is
+    // never logged.
+    if let Some(token) = st.opts.token.as_deref().filter(|t| !t.is_empty()) {
+        let protected = path.starts_with("/v1/") || path == "/status";
+        if protected && !auth_ok(auth.as_deref(), token) {
+            return respond_unauthorized(&mut c);
         }
     }
     let mut body = vec![0u8; len];
@@ -388,8 +438,141 @@ mod tests {
     fn status_lines_have_reason_phrases() {
         assert_eq!(reason_phrase(200), "OK");
         assert_eq!(reason_phrase(400), "Bad Request");
+        assert_eq!(reason_phrase(401), "Unauthorized");
         assert_eq!(reason_phrase(404), "Not Found");
         assert_eq!(reason_phrase(503), "Service Unavailable");
+    }
+
+    fn state_with_token(token: Option<&str>) -> Arc<State> {
+        let mut opts = crate::parse(&["model.glint".to_string()]);
+        opts.token = token.map(str::to_string);
+        Arc::new(State {
+            engine: Mutex::new(None),
+            status: Mutex::new(json!({"state": "ready"})),
+            cancel: AtomicBool::new(false),
+            opts,
+        })
+    }
+
+    /// Send one raw HTTP request to handle() over loopback and return the raw response.
+    fn request(st: &Arc<State>, req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sta = st.clone();
+        let worker = std::thread::spawn(move || {
+            let (c, _) = listener.accept().unwrap();
+            let _ = handle(c, sta);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).ok();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        worker.join().unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn status_line(resp: &str) -> &str {
+        resp.lines().next().unwrap_or("")
+    }
+
+    fn body_json(resp: &str) -> Value {
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn no_token_set_keeps_v1_open() {
+        let st = state_with_token(None);
+        let r = request(&st, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+    }
+
+    #[test]
+    fn correct_token_allows_v1_requests() {
+        let st = state_with_token(Some("s3cret-token"));
+        let r = request(
+            &st,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret-token\r\n\r\n",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+        // The auth scheme is case-insensitive.
+        let r = request(
+            &st,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: bearer s3cret-token\r\n\r\n",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+    }
+
+    #[test]
+    fn wrong_token_gets_openai_401_error() {
+        let st = state_with_token(Some("s3cret-token"));
+        let r = request(
+            &st,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
+        assert!(r.to_ascii_lowercase().contains("www-authenticate: bearer"), "{r}");
+        let j = body_json(&r);
+        assert_eq!(j["error"]["type"], "invalid_request_error");
+        assert_eq!(j["error"]["code"], "invalid_api_key");
+        assert!(j["error"]["param"].is_null());
+        assert!(j["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn missing_header_on_health_stays_open_but_v1_is_401() {
+        let st = state_with_token(Some("s3cret-token"));
+        let r = request(&st, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(body_json(&r)["ok"], true);
+        for path in ["/v1/models", "/v1/status", "/v1/health", "/status"] {
+            let r = request(&st, &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{path}: {r}");
+            let j = body_json(&r);
+            assert_eq!(j["error"]["code"], "invalid_api_key", "{path}");
+        }
+        // POST bodies are checked the same way before the handler runs.
+        let r = request(
+            &st,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
+        // Every method under /v1/* is checked, OPTIONS included.
+        let r = request(&st, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
+        let r = request(
+            &st,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret-token\r\n\r\n",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 204"), "{r}");
+    }
+
+    #[test]
+    fn token_flag_env_and_precedence() {
+        let o = crate::parse(&["model.glint".to_string(), "--token".to_string(), "abc".to_string()]);
+        assert_eq!(o.token.as_deref(), Some("abc"));
+        let o = crate::parse(&["model.glint".to_string(), "--token".to_string(), "".to_string()]);
+        assert_eq!(o.token, None);
+        assert_eq!(crate::pick_token(Some("flag".into()), Some("env".into())).as_deref(), Some("flag"));
+        assert_eq!(crate::pick_token(None, Some("env".into())).as_deref(), Some("env"));
+        assert_eq!(crate::pick_token(Some("".into()), Some("env".into())), None);
+        assert_eq!(crate::pick_token(None, Some("".into())), None);
+        assert_eq!(crate::pick_token(None, None), None);
+    }
+
+    #[test]
+    fn bearer_parser_handles_missing_and_malformed_headers() {
+        assert!(!auth_ok(None, "abc"));
+        assert!(!auth_ok(Some("abc"), "abc"));
+        assert!(!auth_ok(Some("Basic abc"), "abc"));
+        assert!(!auth_ok(Some("Bearer"), "abc"));
+        assert!(!auth_ok(Some("Bearer ab"), "abc"));
+        assert!(!auth_ok(Some("Bearer abcdef"), "abc"));
+        assert!(auth_ok(Some("Bearer abc"), "abc"));
+        assert!(auth_ok(Some("bEaReR   abc"), "abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 }
 

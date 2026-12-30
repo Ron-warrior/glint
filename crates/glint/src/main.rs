@@ -15,8 +15,8 @@ const USAGE: &str = "glint — Muse Glimmer 1.5 inference engine
 USAGE:
   glint convert <Muse-Glimmer-1.5-30B-INT4 dir> <out.glint>
   glint chat    <model.glint> [options]
-  glint serve   <model.glint> [options] [--port 8377] [--host 127.0.0.1]
-  glint bench   <model.glint> [options]
+  glint serve   <model.glint> [options] [--port 8377] [--host 127.0.0.1] [--token VALUE]
+  glint bench   <model.glint> [options] [--json]
   glint plan    <model.glint> [--budget-gb N]
   glint tune    <model.glint>             (measure flash/cores/GPU, writes glint-tune.json)
   glint diag                             (JSON: CPU, memory, NPU report)
@@ -37,7 +37,10 @@ OPTIONS:
   --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
   --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
   --gpu <share|off>     share of each multi-token matmul on the GPU (default: from glint-tune.json)
+  --token <value>       require \"Authorization: Bearer <value>\" on /v1/* (default: GLINT_TOKEN env;
+                        unset or empty = off)
   --temp/--top-k/--top-p/--seed  sampling (defaults 1.0 / 64 / 0.95)
+  --json                (bench) print one JSON object instead of text
 ";
 
 fn usage_exit() -> ! {
@@ -63,6 +66,19 @@ pub struct Opts {
     pub sessions: Option<PathBuf>,
     /// GPU share of each matmul (0 = off); from glint-tune.json unless --gpu is given
     pub gpu: f32,
+    /// true when --json was given: bench prints one JSON object
+    pub json: bool,
+    /// Required bearer token for /v1/* (None = no authentication)
+    pub token: Option<String>,
+}
+
+/// Pick the API token: an explicit --token wins over GLINT_TOKEN, and an empty
+/// value turns authentication off.
+pub fn pick_token(flag: Option<String>, env: Option<String>) -> Option<String> {
+    match flag {
+        Some(v) => Some(v).filter(|s| !s.is_empty()),
+        None => env.filter(|s| !s.is_empty()),
+    }
 }
 
 fn parse(args: &[String]) -> Opts {
@@ -83,6 +99,8 @@ fn parse(args: &[String]) -> Opts {
         drafter: None,
         sessions: None,
         gpu: 0.0,
+        json: false,
+        token: pick_token(None, std::env::var("GLINT_TOKEN").ok()),
     };
     let dir = o.model.parent().unwrap_or(Path::new(".")).to_path_buf();
     if dir.join("assistant/model.safetensors").exists() {
@@ -101,6 +119,11 @@ fn parse(args: &[String]) -> Opts {
     }
     let mut i = 1;
     while i < args.len() {
+        if args[i] == "--json" {
+            o.json = true;
+            i += 1;
+            continue;
+        }
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--tokenizer" => o.tokenizer = v.into(),
@@ -122,6 +145,7 @@ fn parse(args: &[String]) -> Opts {
             "--drafter" => o.drafter = if v == "none" { None } else { Some(v.into()) },
             "--sessions" => o.sessions = Some(v.into()),
             "--gpu" => o.gpu = if v == "off" { 0.0 } else { v.parse().unwrap() },
+            "--token" => o.token = pick_token(Some(v), None),
             x => {
                 eprintln!("unknown option {x}\n{USAGE}");
                 std::process::exit(2);
@@ -418,18 +442,109 @@ fn cmd_chat(o: Opts) {
     }
 }
 
+const BENCH_PROMPT: &str = "Write a haiku about a phone that thinks.";
+const BENCH_MAX_NEW: usize = 64;
+
+/// JSON must not contain NaN or infinity.
+fn finite(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// One machine-readable object with everything `glint bench` measures.
+fn bench_json(e: &Engine, st: &glint_core::engine::Stats, o: &Opts, prompt: &str) -> serde_json::Value {
+    use serde_json::json;
+    let (io_s, io_b) = e.model.store.io_stats();
+    let io_s = finite(io_s);
+    let p = &e.model.store.plan;
+    let drafter_gb = e.drafter.as_ref().map(|d| d.resident_bytes() as f64 / 1e9).unwrap_or(0.0);
+    let layers_in_ram = p.pinned_count();
+    json!({
+        "schema": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "config": {
+            "model": o.model.display().to_string(),
+            "ctx": o.ctx,
+            "ring": o.ring,
+            "draft_max": o.draft,
+            "drafter": e.drafter.is_some(),
+            "drafter_gb": finite(drafter_gb),
+            "gpu_share": finite(glint_core::gpu::share() as f64),
+            "effort": "low",
+            "max_new": BENCH_MAX_NEW,
+            "prompt": prompt,
+            "sampler": {
+                "temperature": finite(o.sampler.temperature as f64),
+                "top_p": finite(o.sampler.top_p as f64),
+                "top_k": o.sampler.top_k,
+                "seed": o.sampler.seed,
+            },
+        },
+        "thread_counts": {
+            "compute": e.model.pool.threads(),
+            "default_big_cores": glint_core::cpu::default_threads(),
+            "cpu": glint_core::cpu::describe(),
+        },
+        "prefill": {
+            "prompt_tokens": st.prompt_tokens,
+            "reused_tokens": st.reused_tokens,
+            "seconds": finite(st.prefill_secs),
+            "tok_s": finite(st.prompt_tokens as f64 / st.prefill_secs),
+        },
+        "decode": {
+            "tokens": st.gen_tokens,
+            "seconds": finite(st.gen_secs),
+            "tok_s": finite(st.tok_per_sec()),
+            "passes": st.passes,
+            "tokens_per_pass": finite(st.per_pass()),
+            "accepted": st.accepted,
+            "drafted": st.drafted,
+        },
+        "timing": {
+            "fwd_s": finite(st.fwd_secs),
+            "io_wait_s": finite(st.io_wait_secs),
+            "draft_s": finite(st.draft_secs),
+        },
+        "streaming": {
+            "bytes": io_b,
+            "gb": finite(io_b as f64 / 1e9),
+            "busy_seconds": io_s,
+            "gb_s": finite(if io_s > 0.0 { io_b as f64 / 1e9 / io_s } else { 0.0 }),
+        },
+        "plan": {
+            "layers_in_ram": layers_in_ram,
+            "layers_total": p.pinned.len(),
+            "layers_streamed": p.pinned.len().saturating_sub(layers_in_ram),
+            "streamed_bytes_per_pass": p.streamed_bytes_per_pass(),
+            "streamed_gb_per_pass": finite(p.streamed_bytes_per_pass() as f64 / 1e9),
+            "budget_gb": finite(p.budget as f64 / 1e9),
+            "ring": p.ring,
+            "lm_head_pinned": p.lm_head_pinned,
+            "summary": p.describe(),
+        },
+        "kv_mb": finite(e.kv.bytes() as f64 / 1e6),
+    })
+}
+
 fn cmd_bench(o: Opts) {
     let mut e = load_engine(&o, &mut |m| eprintln!("[glint] {m}")).unwrap();
     let cancel = AtomicBool::new(false);
-    let msgs = vec![Message { role: "user".into(), content: "Write a haiku about a phone that thinks.".into(), ..Default::default() }];
-    let params = GenParams { max_new: 64, sampler: o.sampler.clone() };
+    let msgs = vec![Message { role: "user".into(), content: BENCH_PROMPT.into(), ..Default::default() }];
+    let params = GenParams { max_new: BENCH_MAX_NEW, sampler: o.sampler.clone() };
+    let quiet = o.json;
     let st = e.chat(&msgs, &chat_options("low"), &params, &cancel, &mut |_, _| {}, &mut |ev, _| {
-        if let Event::Text { text, .. } = ev {
-            print!("{text}");
-            std::io::stdout().flush().ok();
+        if !quiet {
+            if let Event::Text { text, .. } = ev {
+                print!("{text}");
+                std::io::stdout().flush().ok();
+            }
         }
         true
     });
+    if o.json {
+        let v = bench_json(&e, &st, &o, BENCH_PROMPT);
+        println!("{}", serde_json::to_string(&v).unwrap());
+        return;
+    }
     let (io_s, io_b) = e.model.store.io_stats();
     println!(
         "\nprefill: {} tok in {:.1}s ({:.2} tok/s)\ndecode: {} tok in {:.1}s = {:.3} tok/s over {} passes (draft accepted {}/{})\nstreaming: {:.2} GB in {:.1}s busy ({:.2} GB/s)\nKV cache: {:.1} MB",
@@ -438,4 +553,30 @@ fn cmd_bench(o: Opts) {
         io_b as f64 / 1e9, io_s, if io_s > 0.0 { io_b as f64 / 1e9 / io_s } else { 0.0 },
         e.kv.bytes() as f64 / 1e6
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_flag_is_parsed_without_a_value() {
+        let m = "m.glint".to_string();
+        let o = parse(&[m.clone(), "--json".into()]);
+        assert!(o.json);
+        let o = parse(&[m.clone(), "--json".into(), "--ring".into(), "3".into()]);
+        assert!(o.json);
+        assert_eq!(o.ring, 3);
+        let o = parse(&[m.clone(), "--ring".into(), "3".into(), "--json".into()]);
+        assert!(o.json);
+        assert_eq!(o.ring, 3);
+        assert!(!parse(&[m]).json);
+    }
+
+    #[test]
+    fn finite_replaces_non_finite_numbers() {
+        assert_eq!(finite(1.5), 1.5);
+        assert_eq!(finite(f64::NAN), 0.0);
+        assert_eq!(finite(f64::INFINITY), 0.0);
+    }
 }

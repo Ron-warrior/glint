@@ -9,7 +9,7 @@ built for the **Xiaomi Poco F6 (12 GB) / Redmi Turbo 3** (Snapdragon 8s Gen 3, U
 It keeps Meta's quantization-aware-trained INT4 weights, stores the text model in a
 14.4 GB `.glint` file, and streams from flash the layers that do not fit in RAM.
 
-## Status (v0.3.5)
+## Status (v0.3.6, not yet released; latest release is v0.3.5)
 
 **In the tree**
 
@@ -18,11 +18,20 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
   DFlash-2 speculative decoding plus an n-gram fallback, and OpenCL GPU offload.
 - `glint` CLI and local OpenAI-compatible HTTP server: `convert`, `chat`, `serve`,
   `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `kbench`, `tokenize`,
-  `logits`. Four `glint-core` unit tests (`cargo test --release -p glint-core`).
+  `logits`. Unit tests cover `glint-core` and the server (`cargo test --release
+  -p glint-core -p glint`). `glint bench --json` prints one JSON object with the
+  measured run, and `glint serve` accepts an optional bearer token (`--token` or
+  `GLINT_TOKEN`) for `/v1/*` requests.
 - Android app (Kotlin/Compose, minSdk 29, targetSdk 35): setup/download screen, chats
   with saved history, share a chat as Markdown through the Android share sheet,
   thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
   foreground engine service. Releases up to v0.3.5 are published APKs.
+- Build scripts: `scripts/version.sh`, `scripts/apk-build.sh` and
+  `scripts/apk-publish.sh` are copied from
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) (MIT licence, commit
+  `cc2c80c5ba6ee67f048df8c4b15224260c2354cb`). Local and CI APK builds call the same
+  scripts, take the version from `android/app/build.gradle.kts` and use the same
+  signing environment variables.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
   cross-compiles the engines (bionic for Android, static musl fallback); a second job
   on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its
@@ -34,15 +43,18 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
 
 - The vision encoder is not implemented and not run. The NPU is not used (`glint diag`
   reports why).
-- Release APKs are signed by CI with a private key kept outside the repository, in
-  GitHub Actions secrets. The signing key changed in v0.3.5: builds up to v0.3.4 were
-  signed with a key that was public in the repository and must not be trusted, and
-  users with an old build must uninstall it first. The app is still for sideloading
-  only and is not Play-ready; see [SECURITY.md](SECURITY.md).
-- `glint serve` has no authentication. It binds `127.0.0.1` by default; do not expose it
-  with `--host` on an untrusted network.
-- No benchmark numbers, speedup numbers or model-quality scores are published in this
-  repository. See [Not measured yet](#not-measured-yet).
+- Release APKs are signed by CI with a private key kept outside the repository, only
+  in GitHub Actions secrets. The signing key changed in v0.3.5: builds up to v0.3.4
+  were signed with a key that was public in the repository and must not be trusted,
+  and users with an old build must uninstall it first. The app is still for
+  sideloading only and is not Play-ready; see [SECURITY.md](SECURITY.md).
+- `glint serve` has optional authentication, off by default: set `--token <value>` or
+  `GLINT_TOKEN` to require `Authorization: Bearer <value>` on `/v1/*` requests.
+  Without a token it stays open, as before. It binds `127.0.0.1` by default; do not
+  expose it with `--host` on an untrusted network. There is no TLS or rate limiting.
+- No speedup, benchmark or model-quality number is measured or published yet. See
+  [Not measured yet](#not-measured-yet) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+  (commands and an empty results table).
 - Only the Poco F6 / Redmi Turbo 3 target is described here. Other phones, Android
   versions and HyperOS versions are untested.
 
@@ -139,17 +151,25 @@ Both model repositories are public and not gated at the time of writing.
 7. **Local API.** `glint serve` exposes `POST /v1/chat/completions` (streaming SSE and
    non-streaming), `GET /v1/models`, `GET /health`, `GET /v1/status`, `GET /v1/diag`,
    `POST /v1/tune`, `POST /v1/cancel` and `POST /v1/forget`, bound to
-   `127.0.0.1:8377` by default. It has no authentication. Chat requests accept
+   `127.0.0.1:8377` by default. Authentication is optional and off by default: when
+   `--token <value>` (or the `GLINT_TOKEN` environment variable, which `--token`
+   overrides) is set, every `/v1/*` request must send
+   `Authorization: Bearer <value>`. A missing or wrong token gets HTTP 401 with an
+   OpenAI-shaped JSON error (`error.type` = `invalid_request_error`, `error.code` =
+   `invalid_api_key`). `/health` stays open, and with no token set the behaviour and
+   the default `127.0.0.1` bind are unchanged. Chat requests accept
    `stop` (one string or an array; generation stops at the first match and the stop
    text is cut from the answer, never from the reasoning text),
    `max_completion_tokens` as an alias for `max_tokens`, `reasoning_effort`,
    `temperature` and `top_p`. Usage includes `total_tokens`, and `finish_reason`
-   is `length` at the token limit and `stop` otherwise. The request parser and
-   stop handling have unit tests (`cargo test -p glint`). The shared wire layer
-   (messages, stops, stop filter, finish reason, usage, SSE decoder) comes from
-   [`ai-wire`](https://github.com/Ron-warrior/ai-wire), which rusk uses too.
+   is `length` at the token limit and `stop` otherwise. The request parser, stop
+   handling and token authentication have unit tests (`cargo test --release -p glint`).
+   The shared wire layer (messages, stops, stop filter, finish reason, usage, SSE
+   decoder) comes from [`ai-wire`](https://github.com/Ron-warrior/ai-wire), which
+   rusk uses too.
 
-Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
+Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
+`glint serve`; `--token` overrides it), `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 `GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with
 `--seed N` for repeatable sampling), and `GLINT_TEXT` for `glint logits`.
 
@@ -164,11 +184,16 @@ Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 - `crates/glint/src/` — `main.rs` (CLI) and `server.rs` (local HTTP server).
 - `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
   foreground service, model downloader, HTTP client, chat store.
+- `scripts/` — shared `android-kit` build scripts (`version.sh`, `apk-build.sh`,
+  `apk-publish.sh`) used by local builds and CI.
+- `docs/BENCHMARKS.md` — commands to measure speed on a Poco F6 and an empty results
+  table.
 - `tools/reference.py` — independent NumPy reference for the text forward pass.
-- `.github/workflows/` — `build.yml` (engines + APK; signs with the release key when
-  the secrets are set, debug signing otherwise), `release.yml` (tests, engines and
-  signed APK on a `v*` tag or manual dispatch, then creates/updates the GitHub release
-  with `glint-<version>-release.apk` and notes from `.github/release-notes/<tag>.md`),
+- `.github/workflows/` — `build.yml` (engines + APK via `scripts/apk-build.sh`; signs
+  with the release key when the secrets are set, debug signing otherwise),
+  `release.yml` (tests, engines and signed APK on a `v*` tag or manual dispatch, then
+  creates/updates the GitHub release with `glint-<version>.apk` through
+  `scripts/apk-publish.sh` and notes from `.github/release-notes/<tag>.md`),
   `publish.yml` (manual fallback that can sync a source tarball/tag and upload an APK
   by URL with a SHA-256 check), and `.github/release-notes/` (release notes templates
   with `@APK_SIZE@` and `@APK_SHA256@` placeholders filled by `release.yml`).
@@ -180,10 +205,11 @@ Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 - Rust stable (edition 2021; CI uses `dtolnay/rust-toolchain@stable`; no fixed MSRV is
   tested). The workspace builds on Linux x86_64 and arm64. The tuned NEON kernels
   target arm64; on x86_64 the workspace builds and tests with the portable fallback.
-- Rust dependencies: `serde_json`, `fancy-regex`, `libc` (see `Cargo.lock`).
+- Rust dependencies: `serde_json`, `fancy-regex`, `libc` and `ai-wire` (git,
+pinned revision; see `crates/glint/Cargo.toml` and `Cargo.lock`).
 
 ```sh
-cargo test --release -p glint-core
+cargo test --release -p glint-core -p glint
 cargo build --release --workspace          # binary: target/release/glint
 ```
 
@@ -220,32 +246,56 @@ list. Disk space for the converted model plus tokenizer: about 14.4 GB.
 A local APK build needs JDK 17, Android SDK platform 35 (and build-tools), Android NDK
 r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and Gradle
 8.11.1. **The repository has no Gradle wrapper**: install Gradle 8.11.1 yourself, or
-generate and commit one with `gradle wrapper --gradle-version 8.11.1`.
+generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
+`./gradlew` when it exists and `gradle` otherwise). The shared
+[`android-kit`](https://github.com/Ron-warrior/android-kit) scripts in `scripts/` (MIT
+licence, commit `cc2c80c5ba6ee67f048df8c4b15224260c2354cb`) do the engine and APK
+steps; local builds and CI call the same scripts.
 
 ```sh
 rustup target add aarch64-linux-android aarch64-unknown-linux-musl
 
-# 1. Bionic engine (NDK r27c). Use the exact "Engine for Android" step from
-#    .github/workflows/build.yml: it downloads only the NDK sysroot and clang
-#    runtime, wraps clang with --target=aarch64-linux-android29 --sysroot=...
-#    -fuse-ld=lld, then runs:
-cargo build --release --target aarch64-linux-android
+# Tool locations: JAVA_HOME, ANDROID_HOME and ANDROID_NDK_HOME must point at JDK 17,
+# the Android SDK and NDK r27c. The scripts default to /tmp/tools/{jdk,android-sdk,ndk}.
+# Run `bash scripts/apk-build.sh --help` for all options.
 
-# 2. Optional static fallback for Termux / adb shell:
+# Debug APK, with the bionic engine built by NDK clang for API 29 and copied into
+# jniLibs as libglint.so (the app execs it under that name):
+bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint --api 29
+
+# Release APK: same script, same version, same signing inputs as CI.
+# Without GLINT_KEYSTORE_* variables this is debug-signed; see Signing.
+bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
+
+# The script copies the APK to dist/ with the version read from
+# android/app/build.gradle.kts, and prints its size and SHA-256.
+# scripts/version.sh name android/app/build.gradle.kts   -> versionName
+# scripts/version.sh code android/app/build.gradle.kts   -> versionCode
+
+# To package an engine binary that is already built (this is what CI does with
+# the engine from the 'engine' job), pass --engine instead of --rust-bin:
+bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
+
+# Optional static musl engine for Termux / adb shell:
 cargo build --release --target aarch64-unknown-linux-musl
 
-# 3. Put the bionic binary into jniLibs (the app execs it as libglint.so):
-mkdir -p android/app/src/main/jniLibs/arm64-v8a
-cp target/aarch64-linux-android/release/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
-
-# 4. Build the APK (ANDROID_HOME must point at the SDK):
-#    Without GLINT_KEYSTORE_* env vars this is debug-signed; see Signing.
-cd android && gradle assembleRelease
-# APK: android/app/build/outputs/apk/release/app-release.apk
+# Publish an APK to a GitHub release as glint-<version>.apk (needs gh):
+bash scripts/apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
 ```
 
+Signing environment variables for `scripts/apk-build.sh --mode release` (read by
+`android/app/build.gradle.kts`):
+
+| Variable | Meaning |
+| --- | --- |
+| `GLINT_KEYSTORE_FILE` | Path to the PKCS12 release keystore outside the repository (required for a release-signed APK) |
+| `GLINT_KEYSTORE_PASSWORD` | Keystore password (required) |
+| `GLINT_KEY_ALIAS` | Key alias (optional, default `glint`) |
+| `GLINT_KEY_PASSWORD` | Key password (required) |
+
 CI does the same in two jobs: `engine` on `ubuntu-24.04-arm` (tests, bionic engine,
-musl engine) and `apk` on `ubuntu-24.04` (x86_64, because AGP needs a host `aapt2`).
+musl engine) and `apk` on `ubuntu-24.04` (x86_64, because AGP needs a host `aapt2`;
+it runs `scripts/apk-build.sh --app glint --mode release --engine dist/glint-android`).
 It uploads artifact `engine` (`glint-android`, `glint-musl`) and artifact `glint`
 (the APK plus both engines).
 
@@ -255,6 +305,8 @@ Release APKs from v0.3.5 on are signed with an RSA 4096-bit key (alias `glint`;
 self-signed certificate `CN=Glint, OU=Android, O=Glint, C=US`, valid until
 2056-12-22; SHA-256 fingerprint
 `9A:06:30:2F:72:0B:AA:40:F7:A7:F5:54:B9:D1:16:90:17:8B:C9:18:2B:1B:56:F9:2E:19:54:A1:91:8F:3A:33`).
+Release assets are named `glint-<version>.apk` from v0.3.6 on; v0.3.5 and earlier used
+`glint-<version>-release.apk`.
 The keystore and its passwords are not in this repository or its git history.
 They live only as GitHub Actions repository secrets on `Ron-warrior/glint`:
 `GLINT_KEYSTORE_BASE64` (base64 of the PKCS12 keystore), `GLINT_KEYSTORE_PASSWORD`,
@@ -262,30 +314,36 @@ They live only as GitHub Actions repository secrets on `Ron-warrior/glint`:
 
 CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file on the runner outside the
 repository and passes `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`,
-`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` to Gradle as environment variables.
-`build.yml` and `release.yml` both sign the APK this way and verify it with
-`apksigner verify --print-certs` before uploading it. When the variables are
-missing (local build, fork without secrets), the release build type falls back to
-debug signing. To sign a local release build, export those four variables and point
-`GLINT_KEYSTORE_FILE` at a keystore outside the repository. The release APK is still
-for sideloading only and is **not Play-ready**.
+`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` to `scripts/apk-build.sh` (and Gradle) as
+environment variables. `build.yml` and `release.yml` both build the APK with
+`scripts/apk-build.sh` and verify it with `apksigner verify --print-certs` before
+uploading it; `release.yml` refuses to publish when the signing secrets are missing.
+When the variables are missing (local build, fork without secrets), the release build
+type falls back to debug signing. To sign a local release build, export the variables
+in the table above (`GLINT_KEY_ALIAS` is optional and defaults to `glint`), point
+`GLINT_KEYSTORE_FILE` at a keystore outside the repository, and run
+`bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29`. The
+release APK is still for sideloading only and is **not Play-ready**.
 
 The old keystore `android/keystore/glint-release.p12` and its password were public
 in this repository up to v0.3.4 and were removed from the working tree and from all
 branches and tags (rewritten history, force-pushed). Removing it does not revoke the
-old key: APKs up to v0.3.4 must not be trusted or installed. Android cannot update an
-app across a signing-key change, so anyone with an old build must uninstall it before
-installing v0.3.5 (uninstalling also deletes the app's private data, including a
-downloaded model). A later key rotation follows the same steps: new key outside the
-repo, update the four secrets, bump the version, and state in the release notes that
-the key changed. See [SECURITY.md](SECURITY.md).
+old key (certificate SHA-256
+`D9:E7:0D:DC:91:07:A5:25:E6:67:02:46:E8:93:5A:59:12:92:21:7B:BD:F6:00:7C:92:86:67:EC:CB:B7:E4:0D`):
+APKs up to v0.3.4 must not be trusted or installed. Android cannot update an app
+across a signing-key change, so anyone with an old build must uninstall it before
+installing v0.3.5 or later (uninstalling also deletes the app's private data,
+including a downloaded model). A later key rotation follows the same steps: new key
+outside the repo, update the four secrets, bump the version, and state in the release
+notes that the key changed. See [SECURITY.md](SECURITY.md).
 
 `release.yml` builds the tests, both engines and the signed APK on a `v*` tag push
 (or manual dispatch), verifies the signature, computes the APK size and SHA-256, fills
 them into `.github/release-notes/<tag>.md` if that file exists, creates the release
-(if it is missing) and uploads `glint-<version>-release.apk`. `publish.yml` remains
-as a manual fallback that can sync a source tarball and tag and upload a locally
-built APK by URL after checking its SHA-256.
+(if it is missing) and publishes the APK as `glint-<version>.apk` through
+`scripts/apk-publish.sh`. `publish.yml` remains as a manual fallback that can sync a
+source tarball and tag and upload a locally built APK by URL after checking its
+SHA-256.
 
 ### On the phone
 
@@ -302,7 +360,8 @@ built APK by URL after checking its SHA-256.
 - The app runs the engine as a foreground service (notification channel "Glint
   engine"; the engine binary is packaged as `libglint.so` so Android extracts it to
   `nativeLibraryDir` and the service can execute it). The engine listens on
-  `127.0.0.1:8377`; the app talks to it over HTTP.
+  `127.0.0.1:8377`; the app talks to it over HTTP. The app starts the engine
+  without `--token`, so its local server stays open on `127.0.0.1` only.
 - Chat screen: saved chats in the drawer (delete with long-press), long-press a user
   message to edit or copy, long-press a reply to copy or regenerate, thinking levels
   off/low/medium/high/xhigh, keep-screen-on (default on), streaming answer with a
@@ -333,27 +392,38 @@ GLINT_TEXT="The capital of France is" target/release/glint logits model/glimmer-
 
 ## Not measured yet
 
+**No speedup, benchmark or model-quality number is measured or published yet.**
+The table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) is empty on purpose until real
+numbers are measured on a phone.
+
 - **Speed:** no tokens/s, prefill speed, drafter acceptance/speedup or GPU-share gain
-  is recorded in this repository, on the Poco F6 or any other phone. Measure on your
-  device with `glint bench <model>` (prints prefill, decode, streaming GB/s, KV size),
-  `glint tune <model>`, or the app's Speed test (tokens/s, tokens per pass, % time
-  waiting on storage, % drafting, accepted/drafted counts).
+  is recorded in this repository, on the Poco F6 or any other phone.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md) gives the exact commands: the app's Speed
+  test, `glint bench <model> --json` (one JSON object with prefill and decode
+  tokens/s, accepted/drafted counts, streaming read speed, plan numbers, thread
+  counts and configuration) and a 1280-token prompt through `glint serve`.
+  `glint tune <model>` is the command-line tuner behind the app's Speed test.
 - **Accuracy:** no full-model perplexity, task score or stored full-model comparison
   against `tools/reference.py` or a bf16 reference exists in this repository. The
   stored tests cover the Q4 kernel against a scalar fp32 reference, KV session
-  round-trip and f16 conversion; the GPU self-test compares the GPU path with the CPU
-  path and only enables the GPU when the max relative error is below `1e-4`.
+  round-trip, f16 conversion, server request parsing and optional token auth; the GPU
+  self-test compares the GPU path with the CPU path and only enables the GPU when the
+  max relative error is below `1e-4`.
 - **Other devices:** only the Poco F6 / Redmi Turbo 3 (12 GB) is the stated target.
   Snapdragon kernels, GPU tuning, thermal throttling, battery use and HyperOS
   behaviour on other phones or versions are untested.
 - **Vision and NPU:** image/video input is not supported, and the Hexagon NPU is not
   used.
-- **Security:** `glint serve`'s API has no authentication or rate limiting and has not
-  been audited for exposure beyond localhost.
+- **Security:** `glint serve` has optional bearer-token authentication (`--token` or
+  `GLINT_TOKEN`), off by default, and no TLS or rate limiting. The token is sent in
+  plain HTTP; use it only on localhost or a trusted network. The server binds
+  `127.0.0.1` by default and has not been audited for exposure beyond localhost.
 
 ## Licence and weights
 
-- **Code:** Apache-2.0 (see `LICENSE`). Third-party Rust crates and AndroidX libraries
+- **Code:** Apache-2.0 (see `LICENSE`). The scripts in `scripts/` come from
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) and are MIT-licensed
+  (see `scripts/LICENSE.android-kit`). Third-party Rust crates and AndroidX libraries
   keep their own licences (see `Cargo.lock` and `android/app/build.gradle.kts`).
 - **Model weights are not in this repository.** Both Hugging Face repositories
   (`meta-models/Muse-Glimmer-1.5-30B-INT4` and
