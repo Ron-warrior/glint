@@ -6,93 +6,323 @@
 
 A from-scratch Rust inference engine and Android app for **Meta's Muse Glimmer 1.5 30B**,
 built for the **Xiaomi Poco F6 (12 GB) / Redmi Turbo 3** (Snapdragon 8s Gen 3, UFS 4.0).
+It keeps Meta's quantization-aware-trained INT4 weights, stores the text model in a
+14.4 GB `.glint` file, and streams from flash the layers that do not fit in RAM.
 
-## The problem
+## Status (v0.3.4)
 
-Muse Glimmer 1.5 is a dense 29.6B model. Meta's quantization-aware-trained INT4 weights are
-14.4 GB for the text model. Android lets one app hold roughly 7–8 GB of a 12 GB phone.
+**In the tree**
 
-## The answer: keep the model exact, solve memory with engineering
+- `glint-core` engine: `.glint` container, Q4/INT8 kernels (NEON SDOT and i8mm SMMLA),
+  layer streaming with an in-RAM residency plan, KV cache with session save/load,
+  DFlash-2 speculative decoding plus an n-gram fallback, and OpenCL GPU offload.
+- `glint` CLI and local OpenAI-compatible HTTP server: `convert`, `chat`, `serve`,
+  `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `kbench`, `tokenize`,
+  `logits`. Four `glint-core` unit tests (`cargo test --release -p glint-core`).
+- Android app (Kotlin/Compose, minSdk 29, targetSdk 35): setup/download screen, chats
+  with saved history, thinking levels, Home panels (speed test, RAM plan, phone setup,
+  privacy), foreground engine service. Releases up to v0.3.4 are published APKs.
+- CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
+  cross-compiles the engines (bionic for Android, static musl fallback); a second job
+  on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its
+  signature.
 
-1. **No re-quantization, ever.** glint reads Meta's packed INT4 codes, fp16 scales and fp16
-   fractional offsets byte for byte (`fractional_q4`, group 256). Activations are quantized
-   exactly as in training (dynamic per-token symmetric INT8, fp16 scale, RTNE). Global-layer
-   KV cache uses the trained fractional-Q4 gs32 format; sliding-window layers stay bf16.
-   This is the recipe the model was trained under, so quality is the trained model's.
-2. **Integer kernels.** `y = xs·Σg s·(Σ q·xq + off·Σ xq)`: the inner sum is pure INT8×INT4
-   SDOT on ARMv8.2, so the only rounding is fp32 accumulation, finer than the bf16 reference.
-3. **Layer streaming.** The `.glint` file stores each decoder layer as one 64 KiB-aligned
-   region (~260 MB). A planner pins as many layers as the RAM budget allows (spread evenly)
-   plus the LM head; the rest are streamed from UFS with parallel O_DIRECT reads into a
-   ring of buffers, staying ahead of compute and pre-loading the next pass while idle.
-4. **Meta's DFlash-2 drafter, lossless.** Streaming makes a pass cost about the same for 1
-   token or 16, so every pass verifies a 15-token block proposed in one shot by Meta's
-   official 5-layer DFlash-2 drafter (exact QAT INT4, conditioned on the target's own hidden
-   states from layers 1/13/25/37/49, with its dynamic conv and pairwise candidate selector).
-   Rejection sampling against the drafter's selector distribution keeps the output
-   distribution exactly the target's. Falls back to n-gram lookup if the drafter is absent.
-5. **Tuned for the Snapdragon 8s Gen 3.** Compute threads pinned to the big cores
-   (X4 + 4x A720), flash readers on the A520s, 8-deep 2 MiB reads for UFS 4.0, and i8mm
-   SMMLA kernels (1.6x SDOT on 16-token verify passes).
-6. **Cache reuse.** Multi-turn chats only process new tokens (the app sends reasoning back
-   so the previous reply's exact tokens are reused), and each chat's cache is parked on
-   disk when you switch chats (the 8 most recent are kept).
+**Not done, or limited**
+
+- The vision encoder is not implemented and not run. The NPU is not used (`glint diag`
+  reports why).
+- The release APK is signed with a keystore committed to this repository. Anyone with
+  the repository can sign an APK that Android accepts as an update for this package.
+  The app is not ready for a public release or Play; see [SECURITY.md](SECURITY.md).
+- `glint serve` has no authentication. It binds `127.0.0.1` by default; do not expose it
+  with `--host` on an untrusted network.
+- No benchmark numbers, speedup numbers or model-quality scores are published in this
+  repository. See [Not measured yet](#not-measured-yet).
+- Only the Poco F6 / Redmi Turbo 3 target is described here. Other phones, Android
+  versions and HyperOS versions are untested.
+
+## Verified numbers
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Model size | ~29.6B parameters including the ~1.8B vision encoder; the text decoder is ~27.9B by the config shapes | Meta model card; `config.json` |
+| Text `.glint` file | 14,364,686,336 bytes (14.365 GB) | `glint fetchplan` on the HF index and shard headers |
+| One decoder layer | 249,573,376 bytes (249.6 MB), 52 layers | same |
+| Embedding / LM head | 693,428,736 bytes (693.4 MB) each | same |
+| HF weight files | 4 shards, 16,048,785,913 bytes total (16.05 GB) including the 1.655 GB vision shard 4; `fetchplan` and the app use only shards 1–3 | Hugging Face API (`?blobs=true`) |
+| Model architecture | 52 layers (39 sliding-window 2048 with RoPE, 13 global NoPE), 32 query / 2 KV heads, head_dim 128, vocab 202048, hidden 6656, intermediate 19968, QK scale 3.87, output multiplier 0.196116, softcap 20, RMS eps 1e-5, post-norm eps 1e-8 | HF `config.json` |
+| Sampler defaults | temperature 1.0, top_p 0.95, top_k 64 | `sampler.rs`, HF `generation_config.json` |
+| Drafter | `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`, `model.safetensors` 1,750,416,504 bytes (1.75 GB); 5 layers (DFlash2DraftModel, hidden 6656), block size 16, mask token 201818, taps at layers 1/13/25/37/49, conv kernel 2 / group 16, selector rank 256 / top-k 16, fractional Q4 group 256 | Hugging Face API and `config.json` |
+| Tokenizer | `tokenizer.json` 28,129,897 bytes (28.1 MB), separate from the model file | Hugging Face API |
+| Engine defaults | `--ctx 32768`, `--ring 2`, `--draft 15`, `--effort high`; auto RAM budget keeps 2.5 GB free | `crates/glint/src/main.rs`, `diag.rs` |
+
+How the container numbers were produced:
+
+```sh
+# meta dir holds config.json, model.safetensors.index.json and <shard>.header
+# (the first 8 bytes of each shard + its safetensors JSON header, as the app stores them)
+glint fetchplan <meta dir> out.glint | python3 -c "import sys,json; r=[json.loads(l) for l in sys.stdin]; print(len(r), sum(x['end']-x['start'] for x in r))"
+# 1463 14364686336
+
+curl -s 'https://huggingface.co/api/models/meta-models/Muse-Glimmer-1.5-30B-INT4?blobs=true' \
+  | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['cardData']['license'], sum(x['size'] for x in d['siblings']))"
+```
+
+Both model repositories are public and not gated at the time of writing.
+
+## How it works
+
+1. **Trained weights, no re-quantization.** The `.glint` container copies Meta's packed
+   INT4 codes, fp16 scales and fp16 fractional offsets byte for byte
+   (`fractional_q4`, group 256); nothing is re-quantized during conversion. Activations
+   are dynamic per-token INT8 as in training. The global-layer KV cache uses fractional
+   Q4 group 32; sliding-window layers keep bf16.
+2. **Integer kernels.** `y = xs·Σg s·(Σ q·xq + off·Σ xq)`: the inner sum is integer
+   math, accumulated in fp32. The arm64 build uses NEON SDOT (ARMv8.2) and SMMLA (i8mm)
+   for multi-token passes when the CPU reports i8mm at runtime (`GLINT_NO_I8MM=1`
+   disables it). `q4::tests::kernel_matches_reference` checks the kernel against a
+   scalar fp32 reference (tolerance `1e-4` relative, `cargo test --release -p glint-core`).
+   No SMMLA-vs-SDOT speedup number is measured or recorded in this repository.
+3. **Layer streaming.** Each decoder layer is one 64 KiB-aligned region in the `.glint`
+   file. The planner reserves the LM head (read twice per pass, if the budget allows),
+   the stream buffers (`--ring`, at least 2) and then pins as many complete layers as
+   fit, spread evenly over the stack. The remaining layers are streamed from flash on
+   every pass through the ring, using O_DIRECT preads (8 lanes × 2 MB chunks by
+   default; falls back to buffered reads if O_DIRECT fails). Read threads are pinned to
+   the little cores and compute threads to the big cores (on the 8s Gen 3: X4 +
+   4× A720). The auto budget is `MemAvailable − 2.5 GB` minus the drafter, but never
+   below the LM head + two layer buffers, so a phone with very little free RAM can
+   exceed the reserve rather than fail to load. `--budget-gb` fixes the budget
+   (weights + drafter) and skips the automatic clamp.
+4. **DFlash-2 speculative decoding.** Meta's 5-layer DFlash-2 draft model proposes up
+   to 15 tokens per pass (block size 16: one anchor and 15 mask tokens), conditioned on
+   the target's raw embeddings and hidden states from layers 1, 13, 25, 37 and 49.
+   The target model verifies all 16 positions in one forward pass. With greedy
+   sampling, a draft token is accepted only if it equals the target's choice; with
+   temperature > 0, rejection sampling against the target distribution (residual
+   fallback) keeps the output distribution the same as plain sampling. The engine
+   reports `accepted`/`drafted` counts in its stats. If the drafter is absent or fails
+   to load, the engine falls back to n-gram lookup drafting (`--draft 0` or
+   `--drafter none` disables drafting). No speedup number is measured or recorded here.
+5. **Tuning, GPU and thermal/watchdog behaviour.** `glint tune <model>` or the app's
+   **Speed test** measures flash reads (direct vs buffered, 4–16 lanes, 1–8 MB chunks),
+   compute thread counts and Adreno GPU shares, then writes `glint-tune.json` next to
+   the model. The app's speed test also applies threads and GPU share live, rebuilds
+   the RAM plan to the new budget (and keeps the old plan if swap grows by more than
+   0.15 GB), times a 48-token reply with thinking off, and deletes that temporary
+   session. The GPU path loads OpenCL at runtime, keeps weights in fine-grained shared
+   memory and splits multi-token matmul rows between GPU and big cores; it is only
+   enabled when tuning stored a positive GPU share after a CPU-vs-GPU check passed
+   (max relative error must stay below `1e-4`). Single-token decode stays on the CPU.
+   The bionic Android build is the one that can load the vendor OpenCL driver; the
+   static musl build is the fallback for Termux / adb shell. A watchdog checks swapped
+   memory every 15 s and lowers the RAM plan by the swapped amount + 0.5 GB (down to
+   the minimum plan) when it exceeds 0.25 GB. The Adreno GPU is not used at all unless
+   the speed test turns it on.
+6. **Chat format, cache reuse and sessions.** `chat.rs` implements the text chat
+   template from the model repository (text chats without tools), including the
+   `to=self` reasoning channel. Reasoning effort is written into the system prompt as a
+   reasoning strength value (low 8, medium 32, high 256, xhigh 512; default high).
+   Thinking `off` is not a model setting: glint maps it to low strength and pre-fills
+   the answer header to skip the reasoning channel, so hard questions can get weaker
+   answers. Multi-turn chats reuse the cached prefix; the app sends earlier reasoning
+   back as `reasoning_content` so the previous reply's tokens are reused exactly.
+   Each chat's KV cache is parked under the sessions directory (CLI default: `<model
+   dir>/sessions/`; the app uses its private `sessions/` directory), keeping the 8 most
+   recently used chats on disk. The app passes `glint_session=<chat id>` and calls
+   `/v1/forget` when a chat is deleted.
+7. **Local API.** `glint serve` exposes `POST /v1/chat/completions` (streaming SSE and
+   non-streaming), `GET /v1/models`, `GET /v1/status`, `GET /v1/diag`,
+   `POST /v1/tune`, `POST /v1/cancel` and `POST /v1/forget`, bound to
+   `127.0.0.1:8377` by default. It has no authentication.
+
+Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
+`GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with
+`--seed N` for repeatable sampling), and `GLINT_TEXT` for `glint logits`.
 
 ## Layout
 
-- `crates/glint-core` — engine: `q4.rs` kernels, `model.rs` forward pass, `store.rs`
-  residency + streaming, `engine.rs` generation + speculation, `tokenizer.rs` BPE,
-  `chat.rs` Glimmer chat format, `format.rs` `.glint` container.
-- `crates/glint` — CLI + OpenAI-compatible local server (`/v1/chat/completions`, SSE).
-- `android/` — Kotlin/Compose app with a Hark-style chat UI; runs the engine as a
-  foreground service and installs the model straight from Hugging Face.
-- `tools/reference.py` — independent NumPy reference used to validate the forward pass.
+- `crates/glint-core/src/` — engine: `format.rs` (`.glint` container, `fetchplan`),
+  `store.rs` (residency plan, streaming), `model.rs` (forward pass, KV cache),
+  `q4.rs` (kernels), `engine.rs` (generation, sessions), `draft.rs` (DFlash-2 drafter
+  and n-gram fallback), `gpu.rs` (OpenCL), `diag.rs` (tuner and system report),
+  `chat.rs`, `tokenizer.rs`, `sampler.rs`, `config.rs`, `num.rs`, `pool.rs`,
+  `cpu.rs`, `mmap.rs`, `safetensors.rs`.
+- `crates/glint/src/` — `main.rs` (CLI) and `server.rs` (local HTTP server).
+- `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
+  foreground service, model downloader, HTTP client, chat store.
+- `tools/reference.py` — independent NumPy reference for the text forward pass.
+- `.github/workflows/` — `build.yml` (engines + APK), `release.yml` (attach the APK
+  from a successful build run to a release tag), `publish.yml` (manual workflow that
+  can sync a source tarball/tag and upload an APK by URL with a SHA-256 check).
 
-## Use
+## Requirements and build
 
+### Engine and CLI
+
+- Rust stable (edition 2021; CI uses `dtolnay/rust-toolchain@stable`; no fixed MSRV is
+  tested). The workspace builds on Linux x86_64 and arm64. The tuned NEON kernels
+  target arm64; on x86_64 the workspace builds and tests with the portable fallback.
+- Rust dependencies: `serde_json`, `fancy-regex`, `libc` (see `Cargo.lock`).
+
+```sh
+cargo test --release -p glint-core
+cargo build --release --workspace          # binary: target/release/glint
 ```
-glint convert Muse-Glimmer-1.5-30B-INT4/ glimmer-1.5-30b.glint   # on a PC (or let the app install)
-glint chat glimmer-1.5-30b.glint --effort high
-glint serve glimmer-1.5-30b.glint --port 8377      # drafter auto-loads from ./assistant/
+
+### Model download and conversion (CLI)
+
+The text repo is 16.05 GB as Meta ships it (including the vision shard); glint needs
+only the text weights and the tokenizer.
+
+```sh
+huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-INT4 \
+  --local-dir Muse-Glimmer-1.5-30B-INT4
+
+mkdir -p model
+target/release/glint convert Muse-Glimmer-1.5-30B-INT4 model/glimmer-1.5-30b.glint
+# convert copies tokenizer.json next to the .glint file
+
+# Optional: Meta's DFlash-2 drafter (1.75 GB). The CLI auto-loads it from
+# <model dir>/assistant if that directory contains model.safetensors.
+huggingface-cli download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant \
+  config.json model.safetensors --local-dir model/assistant
+
+target/release/glint chat  model/glimmer-1.5-30b.glint --effort high
+target/release/glint serve model/glimmer-1.5-30b.glint --port 8377
+target/release/glint plan  model/glimmer-1.5-30b.glint --budget-gb 7.5
 ```
 
-On the phone: install the APK, tap **Download Muse Glimmer 1.5** (Wi-Fi, ~15 GB free). The
-app fetches only the tensor byte ranges it needs into the final file, resumably.
+No Hugging Face token is needed (both repositories are public and not gated at the time
+of writing). `--drafter <dir|none>` selects or disables the drafter; `--draft 0`
+disables speculation. Run `glint` with no arguments for the full command and option
+list. Disk space for the converted model plus tokenizer: about 14.4 GB.
 
-ADB alternative: `adb push glimmer-1.5-30b.glint tokenizer.json /sdcard/Android/data/ai.glint.app/files/`
+### Android app
 
-Build: GitHub Actions (`.github/workflows/build.yml`) produces the APK and the static
-arm64 engine. Locally: `cargo build --release --target aarch64-unknown-linux-musl`.
+A local APK build needs JDK 17, Android SDK platform 35 (and build-tools), Android NDK
+r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and Gradle
+8.11.1. **The repository has no Gradle wrapper**: install Gradle 8.11.1 yourself, or
+generate and commit one with `gradle wrapper --gradle-version 8.11.1`.
 
-## Poco F6 tuning (v3)
+```sh
+rustup target add aarch64-linux-android aarch64-unknown-linux-musl
 
-- **Speed test** (Home → Speed test, or `glint tune <model>`): measures flash reads
-  (direct vs buffered, 4–16 lanes, 1–8 MB chunks), compute threads on the X4/A720/A520
-  cores, and the Adreno 735 GPU, then writes `glint-tune.json` next to the model. It also
-  times a short reply (tokens per pass, % waiting on storage, % drafting) and gives a
-  copyable report.
-- **Adreno GPU** (`gpu.rs`): OpenCL loaded at runtime. With the GPU on, weights live in
-  fine-grained shared memory and each multi-token matmul is split by rows between the GPU
-  and the big cores. The kernel is bit-exact with the CPU path (verified 0.0 error). It is
-  only enabled when the speed test shows it makes a pass faster.
-- **HyperOS**: setup panel for battery No restrictions, Autostart, Game Turbo and
-  Performance mode. It warns when Memory extension (swap on flash) is on and when the
-  engine's own memory was swapped out. The engine never loads more than the phone has
-  free, the speed test applies a new RAM budget live, and a watchdog lowers the plan
-  when Android swaps Glint out. It also shows thermal status and headroom.
-- **NPU**: the 8s Gen 3 has a Hexagon v73. Qualcomm's toolkit can't represent Meta's fp16
-  group offsets exactly, and HyperOS blocks unsigned NPU code from apps. The speed test
-  reports whether the NPU is reachable, but it isn't used.
-- The engine now ships as an Android (bionic) binary so it can load the vendor GPU driver.
-  The static musl build remains for Termux/adb.
+# 1. Bionic engine (NDK r27c). Use the exact "Engine for Android" step from
+#    .github/workflows/build.yml: it downloads only the NDK sysroot and clang
+#    runtime, wraps clang with --target=aarch64-linux-android29 --sysroot=...
+#    -fuse-ld=lld, then runs:
+cargo build --release --target aarch64-linux-android
 
-## App
+# 2. Optional static fallback for Termux / adb shell:
+cargo build --release --target aarch64-unknown-linux-musl
 
-Saved chats (drawer), long-press a message to edit/copy (or regenerate a reply), thinking
-off/low/medium/high/xhigh, keep-screen-on (default on), and a Speed panel on Home showing
-tokens per pass and how much time goes to storage vs drafting.
+# 3. Put the bionic binary into jniLibs (the app execs it as libglint.so):
+mkdir -p android/app/src/main/jniLibs/arm64-v8a
+cp target/aarch64-linux-android/release/glint android/app/src/main/jniLibs/arm64-v8a/libglint.so
 
-## Not yet
+# 4. Build the APK (ANDROID_HOME must point at the SDK):
+cd android && gradle assembleRelease
+# APK: android/app/build/outputs/apk/release/app-release.apk
+```
 
-Image/video input (vision encoder). Thinking "off" is not an official Glimmer mode: it
-pre-fills the answer header, so hard questions get noticeably weaker answers.
+CI does the same in two jobs: `engine` on `ubuntu-24.04-arm` (tests, bionic engine,
+musl engine) and `apk` on `ubuntu-24.04` (x86_64, because AGP needs a host `aapt2`).
+It uploads artifact `engine` (`glint-android`, `glint-musl`) and artifact `glint`
+(the APK plus both engines).
+
+### Signing
+
+The release build type uses `android/keystore/glint-release.p12` (alias `glint`; the
+store and key passwords are in `android/app/build.gradle.kts`). That keystore and its
+password are in this repository, so anyone with the repository can sign an APK that
+Android accepts as an update for `ai.glint.app`. The release APK is suitable for
+sideloading only and is **not Play-ready**. A public release needs a new keystore kept
+out of the repository and a key rotation (existing installs cannot update across a
+signing-key change; they must uninstall or move to a new application ID). See
+[SECURITY.md](SECURITY.md).
+
+`release.yml` downloads the `glint` artifact from a successful `build.yml` run at the
+chosen tag and attaches `glint-<version>-release.apk` to the release. `publish.yml` is
+the manual workflow used for the v0.3.x releases: it can sync a source tarball and tag
+and upload a locally built APK by URL after checking its SHA-256.
+
+### On the phone
+
+- Target: Poco F6 (12 GB) / Redmi Turbo 3 with HyperOS. Keep about **17 GB free**
+  (14.37 GB model + 1.75 GB drafter + 28 MB tokenizer + metadata).
+- Install the APK. The setup screen downloads Muse Glimmer 1.5 from Hugging Face with
+  HTTP Range requests straight into the final `.glint` file (no full shards on disk),
+  records finished ranges so it can resume, skips vision tensors, then downloads the
+  1.75 GB drafter and checks its exact byte size (`1,750,416,504`) and `config.json`.
+  If the model already exists, tapping download installs the drafter.
+- ADB alternative: push `glimmer-1.5-30b.glint`, `tokenizer.json` and the drafter
+  directory as `assistant/` (with `config.json` and `model.safetensors`) into the
+  app's external files directory (`/sdcard/Android/data/ai.glint.app/files/`).
+- The app runs the engine as a foreground service (notification channel "Glint
+  engine"; the engine binary is packaged as `libglint.so` so Android extracts it to
+  `nativeLibraryDir` and the service can execute it). The engine listens on
+  `127.0.0.1:8377`; the app talks to it over HTTP.
+- Chat screen: saved chats in the drawer (delete with long-press), long-press a user
+  message to edit or copy, long-press a reply to copy or regenerate, thinking levels
+  off/low/medium/high/xhigh, keep-screen-on (default on), streaming answer with a
+  thinking card and per-reply stats.
+- Home screen: model/engine status, Speed test (same tuner as `glint tune`, plus the
+  live plan/timed reply), Memory plan, RAM-for-weights slider (0 = Auto, up to 9 GB,
+  applied by restarting the engine), Speed (last reply), Phone setup, Keep screen on
+  and Privacy panels.
+- Phone setup panel (shown for Xiaomi/POCO/Redmi brands too): battery "No
+  restrictions", Autostart, Game Turbo, Performance mode shortcuts, thermal status and
+  headroom; it warns when Memory extension (swap on flash) is detected and when the
+  engine's memory was swapped out. The HyperOS settings screens can move between
+  versions; each shortcut falls back to app details or Settings.
+
+### Python reference tool
+
+`tools/reference.py` is an independent NumPy implementation of the text forward pass
+that reads Meta's INT4 safetensors directly (not the `.glint` file). It needs
+**Python 3 and NumPy** (`pip install numpy`); the repository has no `requirements.txt`.
+It also needs the downloaded Hugging Face repo directory, and it is slow and
+memory-hungry compared with the Rust engine.
+
+```sh
+python3 tools/reference.py Muse-Glimmer-1.5-30B-INT4 128000,1234
+# prints top-5 logits per position; REF_LAYERS=N stops after N layers
+GLINT_TEXT="The capital of France is" target/release/glint logits model/glimmer-1.5-30b.glint
+```
+
+## Not measured yet
+
+- **Speed:** no tokens/s, prefill speed, drafter acceptance/speedup or GPU-share gain
+  is recorded in this repository, on the Poco F6 or any other phone. Measure on your
+  device with `glint bench <model>` (prints prefill, decode, streaming GB/s, KV size),
+  `glint tune <model>`, or the app's Speed test (tokens/s, tokens per pass, % time
+  waiting on storage, % drafting, accepted/drafted counts).
+- **Accuracy:** no full-model perplexity, task score or stored full-model comparison
+  against `tools/reference.py` or a bf16 reference exists in this repository. The
+  stored tests cover the Q4 kernel against a scalar fp32 reference, KV session
+  round-trip and f16 conversion; the GPU self-test compares the GPU path with the CPU
+  path and only enables the GPU when the max relative error is below `1e-4`.
+- **Other devices:** only the Poco F6 / Redmi Turbo 3 (12 GB) is the stated target.
+  Snapdragon kernels, GPU tuning, thermal throttling, battery use and HyperOS
+  behaviour on other phones or versions are untested.
+- **Vision and NPU:** image/video input is not supported, and the Hexagon NPU is not
+  used.
+- **Security:** `glint serve`'s API has no authentication or rate limiting and has not
+  been audited for exposure beyond localhost.
+
+## Licence and weights
+
+- **Code:** Apache-2.0 (see `LICENSE`). Third-party Rust crates and AndroidX libraries
+  keep their own licences (see `Cargo.lock` and `android/app/build.gradle.kts`).
+- **Model weights are not in this repository.** Both Hugging Face repositories
+  (`meta-models/Muse-Glimmer-1.5-30B-INT4` and
+  `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`) are public, not gated, and list
+  `license: apache-2.0` on Hugging Face at the time of writing. Both include
+  `USAGE_POLICY.md`. Downloading or using the weights is governed by Meta's licence
+  and usage policy in those repositories, not by glint's Apache-2.0 code licence. The
+  `.glint` file contains rearranged bytes of Meta's weights and is not covered by this
+  repository's code licence.
+- **Tokenizer data** (`tokenizer.json`, 28.1 MB) is downloaded from the same Hugging
+  Face repository and is not stored here.
+- This repository does not redistribute the weights or the tokenizer.

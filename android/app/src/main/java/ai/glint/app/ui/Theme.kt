@@ -13,7 +13,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-/** A calm, warm, texting-thread palette in the spirit of Hark. */
+/** A calm, warm, texting-thread palette. */
 data class GlintColors(
     val bg: Color,
     val surface: Color,      // cards

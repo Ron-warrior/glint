@@ -152,7 +152,7 @@ fun SpeedTestPanel(vm: ChatViewModel) {
             }
             "done" -> {
                 Big("Tuned for this phone")
-                Small(s.tuneNote.ifEmpty { "The new settings are active. Copy the report to send it to Hark." })
+                Small(s.tuneNote.ifEmpty { "The new settings are active. Copy the report if you want to share it." })
                 Spacer(Modifier.height(8.dp))
                 SelectionContainer {
                     Text(s.tuneText, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = LocalGlint.current.text)

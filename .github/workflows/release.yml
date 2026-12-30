@@ -5,7 +5,7 @@ on:
       tag:
         description: Release tag that gets the built APK
         required: true
-        default: v0.2.0
+        default: v0.3.4
 permissions:
   contents: write
   actions: read

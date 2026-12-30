@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "glint"
-version = "0.1.0"
+version = "0.3.4"
 dependencies = [
  "glint-core",
  "serde_json",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "glint-core"
-version = "0.1.0"
+version = "0.3.4"
 dependencies = [
  "fancy-regex",
  "libc",

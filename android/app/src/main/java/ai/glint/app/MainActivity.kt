@@ -61,7 +61,7 @@ fun SetupScreen(vm: ChatViewModel) {
         Text("Put a 30B mind on your phone.", style = MaterialTheme.typography.titleMedium, fontSize = 24.sp, color = g.text)
         Spacer(Modifier.height(10.dp))
         Text(
-            "Glint downloads Meta's Muse Glimmer 1.5 exactly as trained (4-bit, about 14.4 GB) and runs it with no cloud at all. Use Wi-Fi and keep ~15 GB free.",
+            "Glint downloads Meta's Muse Glimmer 1.5 INT4 weights (about 14.4 GB) plus the 1.75 GB DFlash-2 drafter, and runs them with no cloud at all. Use Wi-Fi and keep about 17 GB free.",
             style = MaterialTheme.typography.bodyLarge, color = g.muted
         )
         Spacer(Modifier.height(24.dp))

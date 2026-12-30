@@ -1,5 +1,15 @@
 target/
+*.glint
+*.apk
+glint-tune.json
 android/.gradle/
 android/build/
 android/app/build/
-*.glint
+android/.kotlin/
+android/local.properties
+android/app/src/main/jniLibs/
+.idea/
+*.iml
+__pycache__/
+*.pyc
+.DS_Store

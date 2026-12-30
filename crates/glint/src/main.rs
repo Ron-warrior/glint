@@ -18,6 +18,12 @@ USAGE:
   glint serve   <model.glint> [options] [--port 8377] [--host 127.0.0.1]
   glint bench   <model.glint> [options]
   glint plan    <model.glint> [--budget-gb N]
+  glint tune    <model.glint>             (measure flash/cores/GPU, writes glint-tune.json)
+  glint diag                             (JSON: CPU, memory, NPU report)
+  glint gputest [T] [share]              (CPU vs GPU layer check)
+  glint kbench  [threads]                (synthetic layer matmul timings)
+  glint tokenize <tokenizer.json>        (JSON strings on stdin -> token ids)
+  GLINT_TEXT=\"...\" glint logits <model.glint>  (top-5 next-token logits)
   glint fetchplan <meta dir> <out.glint>   (phone install: ranges to download)
 
 OPTIONS:
@@ -31,8 +37,13 @@ OPTIONS:
   --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
   --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
   --gpu <share|off>     share of each multi-token matmul on the GPU (default: from glint-tune.json)
-  --temp/--top-k/--top-p  sampling (defaults 1.0 / 64 / 0.95)
+  --temp/--top-k/--top-p/--seed  sampling (defaults 1.0 / 64 / 0.95)
 ";
+
+fn usage_exit() -> ! {
+    eprint!("{USAGE}");
+    std::process::exit(2);
+}
 
 pub struct Opts {
     pub model: PathBuf,
@@ -224,6 +235,9 @@ fn main() {
         }
         "fetchplan" => {
             // glint fetchplan <meta dir with config/index/*.header> <out.glint>
+            if rest.len() < 2 {
+                usage_exit();
+            }
             let lay = glint_core::format::fetch_plan(Path::new(&rest[0]), Path::new(&rest[1])).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1)
@@ -233,13 +247,26 @@ fn main() {
             }
         }
         "plan" => {
+            if rest.is_empty() {
+                usage_exit();
+            }
             let o = parse(rest);
             let h = glint_core::format::read_header(&o.model).unwrap();
             let p = glint_core::store::make_plan(&h, o.budget, o.ring);
             println!("{}", p.describe());
         }
-        "chat" => cmd_chat(parse(rest)),
-        "bench" => cmd_bench(parse(rest)),
+        "chat" => {
+            if rest.is_empty() {
+                usage_exit();
+            }
+            cmd_chat(parse(rest))
+        }
+        "bench" => {
+            if rest.is_empty() {
+                usage_exit();
+            }
+            cmd_bench(parse(rest))
+        }
         "kbench" => {
             // synthetic kernel benchmark: one decoder layer's matmuls from RAM
             use glint_core::q4::{matmul, QAct, Q4};
@@ -268,6 +295,9 @@ fn main() {
         }
         "tune" => {
             // glint tune <model.glint> : measure flash/cores/GPU and write glint-tune.json
+            if rest.is_empty() {
+                usage_exit();
+            }
             let model = PathBuf::from(&rest[0]);
             let prev = glint_core::diag::Tune::load(&model).unwrap_or_default();
             match glint_core::diag::tune(&model, &prev, 0.0, |m| eprintln!("[tune] {m}")) {
@@ -286,6 +316,9 @@ fn main() {
         }
         "tokenize" => {
             // glint tokenize <tokenizer.json>  (reads lines of JSON strings on stdin)
+            if rest.is_empty() {
+                usage_exit();
+            }
             let t = Tokenizer::from_file(Path::new(&rest[0])).unwrap();
             for line in std::io::stdin().lock().lines() {
                 let s: String = serde_json::from_str(&line.unwrap()).unwrap();
@@ -294,7 +327,10 @@ fn main() {
             }
         }
         "logits" => {
-            // glint logits <model> --text "..." : raw-text top-10 next-token logits (validation)
+            // GLINT_TEXT="..." glint logits <model> : top-5 next-token logits (validation)
+            if rest.is_empty() {
+                usage_exit();
+            }
             let text = std::env::var("GLINT_TEXT").unwrap_or_else(|_| "The capital of France is".into());
             let o = parse(rest);
             let mut e = load_engine(&o, &mut |m| eprintln!("[glint] {m}")).unwrap();
@@ -312,6 +348,9 @@ fn main() {
             }
         }
         "serve" => {
+            if rest.is_empty() {
+                usage_exit();
+            }
             let o = parse(rest);
             server::serve(o);
         }

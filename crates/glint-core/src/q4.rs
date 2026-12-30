@@ -1,12 +1,12 @@
 //! INT4(gs=256, fp16 scale + fractional fp16 offset) x INT8(per-token) linear
-//! layers, exactly as Muse Glimmer was quantization-aware trained:
+//! layers, following Meta's QAT quantization spec:
 //!
-//!   W[n,k] = (q[n,k] + off[n,g]) * s[n,g]          (bit-exact trained weight)
+//!   W[n,k] = (q[n,k] + off[n,g]) * s[n,g]          (dequantized weight)
 //!   x[t,k] = xq[t,k] * xs[t]                        (dynamic per-token INT8)
 //!   y[t,n] = xs[t] * sum_g s[n,g] * ( sum_k q*xq  +  off[n,g] * sum_k xq )
 //!
-//! The inner sum is pure integer math (SDOT on ARMv8.2+), so the only rounding
-//! is fp32 accumulation — strictly finer than the bf16 reference.
+//! The inner sum is pure integer math (SDOT on ARMv8.2, SMMLA on i8mm), and
+//! accumulation is fp32.
 
 use crate::num::{f16_table, fp16_round};
 use crate::pool::Pool;
@@ -247,20 +247,14 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+#[cfg(target_arch = "aarch64")]
 fn use_i8mm() -> bool {
     static U: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *U.get_or_init(|| {
         if std::env::var_os("GLINT_NO_I8MM").is_some() {
             return false;
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            std::arch::is_aarch64_feature_detected!("i8mm")
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            false
-        }
+        std::arch::is_aarch64_feature_detected!("i8mm")
     })
 }
 
@@ -269,7 +263,10 @@ unsafe fn kernel_rows(w: &Q4, a: &QActView, r0: usize, r1: usize, out: *mut f32)
     let g = w.k / GS;
     let t = a.t;
     let mut acc = [0f32; MAX_T];
+    #[cfg(target_arch = "aarch64")]
     let mut start = r0;
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = r0;
     #[cfg(target_arch = "aarch64")]
     if t >= 2 && use_i8mm() {
         use std::arch::aarch64::*;

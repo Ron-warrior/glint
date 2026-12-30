@@ -98,7 +98,7 @@ fun renderInline(text: String, codeBg: androidx.compose.ui.graphics.Color): Anno
     }
 }
 
-/** A code card, like Hark's code card: titled, scrollable, one-tap copy. */
+/** A code card: titled, scrollable, one-tap copy. */
 @Composable
 fun CodeCard(lang: String, code: String) {
     val g = LocalGlint.current

@@ -22,7 +22,7 @@ import ai.glint.app.ChatViewModel
 import ai.glint.app.engine.EngineService
 import ai.glint.app.engine.Prefs
 
-/** Home: glanceable panels about the engine, like Hark's Home surface. */
+/** Home: glanceable panels about the engine. */
 @Composable
 fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
     val g = LocalGlint.current
@@ -37,7 +37,7 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Panel("Model", Modifier.weight(1f)) {
                     Big("30B")
-                    Small("Muse Glimmer 1.5 · Meta's exact QAT INT4 weights")
+                    Small("Muse Glimmer 1.5 · Meta's QAT INT4 weights, unmodified")
                 }
                 Panel("Engine", Modifier.weight(1f)) {
                     Big(s.state.replaceFirstChar { it.uppercase() })
@@ -74,7 +74,7 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                     Spacer(Modifier.height(6.dp))
                     Small("%.1f tokens per weight pass · %.1f s per pass".format(s.lastPerPass, s.lastPassSecs))
                     Small("%.0f%% waiting on storage · %.0f%% drafting".format(s.lastIoShare * 100, s.lastDraftShare * 100))
-                    Small(if (s.drafter) "DFlash-2 drafter on" else "Drafter off: download it from the chat for a big speedup")
+                    Small(if (s.drafter) "DFlash-2 drafter on" else "Drafter off: download it from the chat to speed up replies")
                 } else Small("Appears after your next reply.")
                 if (s.cpu.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Small("${s.threads} compute threads · ${s.cpu}") }
                 Small(if (s.gpuShare > 0) "Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100) else "GPU not in use (the speed test turns it on if it helps)")

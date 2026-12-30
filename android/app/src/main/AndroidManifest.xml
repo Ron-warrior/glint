@@ -13,7 +13,6 @@
         android:roundIcon="@drawable/ic_glint"
         android:largeHeap="true"
         android:extractNativeLibs="true"
-        android:usesCleartextTraffic="true"
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/Theme.Glint">
         <!-- Adreno GPU driver (vendor public library) -->

@@ -145,9 +145,9 @@ private fun SpeedPackCard(vm: ChatViewModel) {
         Modifier.fillMaxWidth().background(g.surface, RoundedCornerShape(16.dp))
             .border(0.5.dp, g.hairline, RoundedCornerShape(16.dp)).padding(14.dp)
     ) {
-        Text("Make Glimmer several times faster", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = g.text)
+        Text("Make Glimmer faster", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = g.text)
         Spacer(Modifier.height(4.dp))
-        Text("Meta's DFlash-2 drafter (1.75 GB) guesses 15 words at a time and the 30B model checks them all in one go. Answers stay exactly the same.",
+        Text("Meta's DFlash-2 drafter (1.75 GB) proposes up to 15 tokens per pass for the 30B model to check in one go, without changing how answers are sampled.",
             style = MaterialTheme.typography.bodyMedium, color = g.muted)
         Spacer(Modifier.height(10.dp))
         when {
@@ -274,7 +274,7 @@ private fun AssistantTurn(m: Msg, isLive: Boolean, vm: ChatViewModel) {
     }
 }
 
-/** The live card: what the engine is doing right now (Hark's watchable-work card). */
+/** The live card: what the engine is doing right now. */
 @Composable
 private fun LiveCard(vm: ChatViewModel, m: Msg) {
     val g = LocalGlint.current

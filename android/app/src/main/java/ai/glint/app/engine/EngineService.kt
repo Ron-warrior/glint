@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 /**
  * Keeps the Rust engine (`libglint.so`, an executable) alive in its own
  * process while Glint is in use. Running as a foreground service stops
- * Android's low-memory killer from reclaiming the ~7 GB the model holds.
+ * Android's low-memory killer from reclaiming the weights the model holds.
  */
 class EngineService : Service() {
     private var proc: Process? = null
@@ -82,10 +82,10 @@ class EngineService : Service() {
     private fun startForegroundCompat() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Glimmer engine", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, "Glint engine", NotificationManager.IMPORTANCE_LOW)
         )
         val n = Notification.Builder(this, CHANNEL)
-            .setContentTitle("Glimmer is running on-device")
+            .setContentTitle("Glint is running on-device")
             .setContentText("Muse Glimmer 1.5 30B · nothing leaves your phone")
             .setSmallIcon(android.R.drawable.star_on)
             .setOngoing(true)

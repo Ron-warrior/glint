@@ -3,7 +3,7 @@
 transformers' modeling_muse_glimmer.py + qat_quantization_spec.json, reading Meta's
 INT4 safetensors (not the .glint file). Used to validate glint's Rust forward pass.
 
-usage: reference.py <INT4 dir> <comma-separated token ids>
+usage: reference.py <INT4 dir> <comma-separated token ids>   (needs Python 3 + NumPy)
 """
 import json, sys, struct
 import numpy as np

@@ -13,10 +13,10 @@ import java.net.URL
 
 /**
  * Installs Muse Glimmer 1.5 straight from Hugging Face into the .glint file,
- * without ever storing Meta's 15 GB of shards: only the tensor byte ranges the
+ * without ever storing Meta's full set of shards: only the tensor byte ranges the
  * engine needs are downloaded (HTTP Range) and written at their final offsets.
  * Every range is recorded when finished, so the install resumes after a drop.
- * Needs ~15 GB free.
+ * Needs about 17 GB free (model, drafter and tokenizer).
  */
 class ModelInstaller(private val ctx: Context) {
     data class Progress(val stage: String, val doneBytes: Long = 0, val totalBytes: Long = 0, val error: String? = null)
@@ -27,7 +27,7 @@ class ModelInstaller(private val ctx: Context) {
     private val repo = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/resolve/main"
     private val drafterRepo = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/resolve/main"
 
-    /** Meta's DFlash-2 drafter (1.75 GB): proposes 15 tokens per pass for the big model to verify. */
+    /** Meta's DFlash-2 drafter (1.75 GB): proposes up to 15 tokens per pass for the big model to verify. */
     private fun installDrafter() {
         if (Paths.drafterReady(ctx)) return
         val dir = Paths.drafter(ctx)

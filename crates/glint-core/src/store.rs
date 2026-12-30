@@ -255,7 +255,7 @@ impl Store {
         self.close_stream();
         let header = self.header.clone();
         let wait = self.wait_ns.load(Ordering::Relaxed);
-        let mut fresh = Store::build(path, header, budget, ring, log)?;
+        let fresh = Store::build(path, header, budget, ring, log)?;
         fresh.wait_ns.store(wait, Ordering::Relaxed);
         *self = fresh;
         Ok(())
