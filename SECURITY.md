@@ -10,7 +10,7 @@ and what an attacker gains.
 ## Supported versions
 
 Only the latest release receives fixes. v0.3.5 is the first release signed with
-the new release key; v0.3.6 (in development) keeps the same key.
+the new release key; v0.3.6 and later keep the same key.
 
 ## Release signing key
 

@@ -9,7 +9,11 @@ built for the **Xiaomi Poco F6 (12 GB) / Redmi Turbo 3** (Snapdragon 8s Gen 3, U
 It keeps Meta's quantization-aware-trained INT4 weights, stores the text model in a
 14.4 GB `.glint` file, and streams from flash the layers that do not fit in RAM.
 
-## Status (v0.3.6, not yet released; latest release is v0.3.5)
+**Download:** [glint-0.3.6.apk](https://github.com/Ron-warrior/glint/releases/download/v0.3.6/glint-0.3.6.apk)
+is the latest release (v0.3.6). All releases are on the
+[releases page](https://github.com/Ron-warrior/glint/releases).
+
+## Status (v0.3.6)
 
 **In the tree**
 
@@ -25,7 +29,7 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
 - Android app (Kotlin/Compose, minSdk 29, targetSdk 35): setup/download screen, chats
   with saved history, share a chat as Markdown through the Android share sheet,
   thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
-  foreground engine service. Releases up to v0.3.5 are published APKs.
+  foreground engine service. Releases up to v0.3.6 are published APKs.
 - Build scripts: `scripts/version.sh`, `scripts/apk-build.sh` and
   `scripts/apk-publish.sh` are copied from
   [`android-kit`](https://github.com/Ron-warrior/android-kit) (MIT licence, commit
