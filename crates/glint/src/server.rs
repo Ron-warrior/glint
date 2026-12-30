@@ -3,7 +3,8 @@
 
 use crate::{chat_options, load_engine, Opts};
 use glint_core::chat::{Event, Message};
-use glint_core::engine::{Engine, GenParams};
+use glint_core::engine::{Engine, GenParams, Stats};
+use glint_core::sampler::SamplerCfg;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -91,11 +92,26 @@ pub fn serve(o: Opts) {
     }
 }
 
+fn reason_phrase(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
 fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
     let b = body.to_string();
     write!(
         c,
-        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{b}",
+        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{b}",
+        reason_phrase(code),
         b.len()
     )
 }
@@ -107,7 +123,7 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     r.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
     let mut len = 0usize;
     loop {
         let mut h = String::new();
@@ -148,6 +164,7 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
             std::thread::spawn(move || run_tune(sta2));
             respond(&mut c, 202, &json!({"ok": true}))
         }
+        ("GET", "/health") | ("GET", "/v1/health") => respond(&mut c, 200, &json!({"ok": true, "state": st.status.lock().unwrap()["state"]})),
         ("GET", "/v1/models") => respond(&mut c, 200, &json!({"object":"list","data":[{"id":"glimmer_1_5","object":"model","owned_by":"meta"}]})),
         ("POST", "/v1/forget") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
@@ -167,12 +184,19 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     }
 }
 
-fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
-    let req: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(e) => return respond(&mut c, 400, &json!({"error": e.to_string()})),
-    };
-    let msgs: Vec<Message> = req["messages"]
+/// Request fields the server understands from an OpenAI-style chat request.
+struct ChatReq {
+    msgs: Vec<Message>,
+    stream: bool,
+    effort: String,
+    sampler: SamplerCfg,
+    max_new: usize,
+    stops: Vec<String>,
+    session: Option<String>,
+}
+
+fn parse_messages(req: &Value) -> Vec<Message> {
+    req["messages"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -187,84 +211,377 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let stream = req["stream"].as_bool().unwrap_or(false);
-    let effort = req["reasoning_effort"].as_str().unwrap_or(&st.opts.effort).to_string();
-    let mut sampler = st.opts.sampler.clone();
+        .unwrap_or_default()
+}
+
+/// `stop` may be one string or an array of up to four strings. Empty ones are ignored.
+fn parse_stops(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match v {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out.truncate(16);
+    out
+}
+
+fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &SamplerCfg) -> Result<ChatReq, String> {
+    let req: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if !req.is_object() {
+        return Err("request body must be a JSON object".into());
+    }
+    let mut sampler = default_sampler.clone();
     if let Some(t) = req["temperature"].as_f64() {
         sampler.temperature = t as f32;
     }
     if let Some(t) = req["top_p"].as_f64() {
         sampler.top_p = t as f32;
     }
-    let max_new = req["max_tokens"].as_u64().unwrap_or(8192) as usize;
+    let max_new = req["max_completion_tokens"]
+        .as_u64()
+        .or_else(|| req["max_tokens"].as_u64())
+        .unwrap_or(8192)
+        .max(1) as usize;
+    Ok(ChatReq {
+        msgs: parse_messages(&req),
+        stream: req["stream"].as_bool().unwrap_or(false),
+        effort: req["reasoning_effort"].as_str().unwrap_or(default_effort).to_string(),
+        sampler,
+        max_new,
+        stops: parse_stops(&req["stop"]),
+        session: req["glint_session"].as_str().or(req["user"].as_str()).map(|s| s.to_string()),
+    })
+}
+
+/// Finds the first place any stop string begins in `text`.
+fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|stop| text.find(stop.as_str())).min()
+}
+
+/// Trims streamed answer text at the first stop sequence. Text that might be the
+/// start of a stop sequence is held back until the next piece arrives.
+struct StopFilter {
+    stops: Vec<String>,
+    pending: String,
+    out: String,
+    hit: bool,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        StopFilter {
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            pending: String::new(),
+            out: String::new(),
+            hit: false,
+        }
+    }
+
+    fn max_len(&self) -> usize {
+        self.stops.iter().map(|s| s.len()).max().unwrap_or(0)
+    }
+
+    fn hit(&self) -> bool {
+        self.hit
+    }
+
+    /// Everything emitted so far (the answer without the stop sequence).
+    fn text(&self) -> &str {
+        &self.out
+    }
+
+    /// Adds a piece of generated text and returns the part that is safe to send now.
+    fn push(&mut self, text: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        self.pending.push_str(text);
+        if self.stops.is_empty() {
+            let emit = std::mem::take(&mut self.pending);
+            self.out.push_str(&emit);
+            return emit;
+        }
+        if let Some(pos) = earliest_stop(&self.pending, &self.stops) {
+            let emit = self.pending[..pos].to_string();
+            self.pending.clear();
+            self.hit = true;
+            self.out.push_str(&emit);
+            return emit;
+        }
+        let hold = self.max_len().saturating_sub(1);
+        if self.pending.len() <= hold {
+            return String::new();
+        }
+        let mut cut = self.pending.len() - hold;
+        while cut > 0 && !self.pending.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let emit: String = self.pending.drain(..cut).collect();
+        self.out.push_str(&emit);
+        emit
+    }
+
+    /// Flushes the held-back tail at the end of the reply.
+    fn finish(&mut self) -> String {
+        let tail = std::mem::take(&mut self.pending);
+        if !self.hit {
+            self.out.push_str(&tail);
+        }
+        tail
+    }
+}
+
+fn usage_json(stats: &Stats) -> Value {
+    json!({
+        "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.gen_tokens,
+        "total_tokens": stats.prompt_tokens + stats.gen_tokens,
+        "glint": {"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
+                   "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted,
+                   "per_pass": stats.per_pass(), "gen_s": stats.gen_secs, "fwd_s": stats.fwd_secs,
+                   "io_wait_s": stats.io_wait_secs, "draft_s": stats.draft_secs}
+    })
+}
+
+fn finish_reason(hit_stop: bool, gen_tokens: usize, max_new: usize) -> &'static str {
+    if hit_stop || gen_tokens < max_new {
+        "stop"
+    } else {
+        "length"
+    }
+}
+
+fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
+    let req = match parse_chat_request(body, &st.opts.effort, &st.opts.sampler) {
+        Ok(r) => r,
+        Err(e) => return respond(&mut c, 400, &json!({"error": e})),
+    };
     let mut guard = st.engine.lock().unwrap();
     let Some(engine) = guard.as_mut() else {
         return respond(&mut c, 503, &json!({"error": "model still loading"}));
     };
     st.cancel.store(false, Ordering::Relaxed);
-    if let Some(sess) = req["glint_session"].as_str().or(req["user"].as_str()) {
+    if let Some(sess) = req.session.as_deref() {
         engine.switch_session(sess);
     }
     let id = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
-    if stream {
+    if req.stream {
         write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
     }
-    let mut content = String::new();
     let mut reasoning = String::new();
+    let mut answer = StopFilter::new(&req.stops);
     let mut alive = true;
     let send = |c: &mut TcpStream, v: Value| -> bool { write!(c, "data: {}\n\n", v).and_then(|_| c.flush()).is_ok() };
-    let params = GenParams { max_new, sampler };
+    let params = GenParams { max_new: req.max_new, sampler: req.sampler.clone() };
     let mut cs = c.try_clone()?;
     let mut cs2 = c.try_clone()?;
     let stats = engine.chat(
-        &msgs,
-        &chat_options(&effort),
+        &req.msgs,
+        &chat_options(&req.effort),
         &params,
         &st.cancel,
         &mut |done, total| {
-            if stream {
+            if req.stream {
                 send(&mut cs2, json!({"id": id, "object": "glint.progress", "prefill": {"done": done, "total": total}}));
             }
         },
         &mut |ev, s| {
             if let Event::Text { channel, text } = ev {
-                let delta = if channel == "self" {
+                if channel == "self" {
                     reasoning.push_str(text);
-                    json!({"reasoning_content": text})
+                    if req.stream && alive {
+                        alive = send(&mut cs, json!({
+                            "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
+                            "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": null}],
+                            "glint": {"tok_s": s.tok_per_sec(), "tokens": s.gen_tokens}
+                        }));
+                    }
                 } else {
-                    content.push_str(text);
-                    json!({"content": text})
-                };
-                if stream && alive {
-                    alive = send(&mut cs, json!({
-                        "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
-                        "glint": {"tok_s": s.tok_per_sec(), "tokens": s.gen_tokens}
-                    }));
+                    let piece = answer.push(text);
+                    if req.stream && alive && !piece.is_empty() {
+                        alive = send(&mut cs, json!({
+                            "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
+                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}],
+                            "glint": {"tok_s": s.tok_per_sec(), "tokens": s.gen_tokens}
+                        }));
+                    }
+                    if answer.hit() {
+                        alive = false;
+                    }
                 }
             }
             alive
         },
     );
-    let usage = json!({
-        "prompt_tokens": stats.prompt_tokens, "completion_tokens": stats.gen_tokens,
-        "glint": {"tok_s": stats.tok_per_sec(), "prefill_s": stats.prefill_secs, "reused": stats.reused_tokens,
-                   "passes": stats.passes, "drafted": stats.drafted, "accepted": stats.accepted,
-                   "per_pass": stats.per_pass(), "gen_s": stats.gen_secs, "fwd_s": stats.fwd_secs,
-                   "io_wait_s": stats.io_wait_secs, "draft_s": stats.draft_secs}
-    });
+    if !answer.hit() {
+        let tail = answer.finish();
+        if req.stream && alive && !tail.is_empty() {
+            send(&mut cs, json!({
+                "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
+                "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
+            }));
+        }
+    }
+    let reason = finish_reason(answer.hit(), stats.gen_tokens, req.max_new);
+    let usage = usage_json(&stats);
     st.status.lock().unwrap()["last"] = usage["glint"].clone();
-    if stream {
-        send(&mut c, json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": usage}));
+    if req.stream {
+        send(&mut c, json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}], "usage": usage}));
         write!(c, "data: [DONE]\n\n")?;
         Ok(())
     } else {
         respond(&mut c, 200, &json!({
             "id": id, "object": "chat.completion", "model": "glimmer_1_5",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": content, "reasoning_content": reasoning}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.text(), "reasoning_content": reasoning}, "finish_reason": reason}],
             "usage": usage
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(v: Value) -> Result<ChatReq, String> {
+        parse_chat_request(v.to_string().as_bytes(), "high", &SamplerCfg::default())
+    }
+
+    #[test]
+    fn stop_accepts_a_string_or_a_list() {
+        assert_eq!(parse_stops(&json!("END")), vec!["END".to_string()]);
+        assert_eq!(parse_stops(&json!(["a", "", "b"])), vec!["a".to_string(), "b".to_string()]);
+        assert!(parse_stops(&json!(null)).is_empty());
+        assert!(parse_stops(&json!(5)).is_empty());
+    }
+
+    #[test]
+    fn max_completion_tokens_is_used_when_given() {
+        let r = parse(json!({"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 64, "max_tokens": 10})).unwrap();
+        assert_eq!(r.max_new, 64);
+        let r = parse(json!({"messages": [], "max_tokens": 10})).unwrap();
+        assert_eq!(r.max_new, 10);
+        let r = parse(json!({"messages": []})).unwrap();
+        assert_eq!(r.max_new, 8192);
+    }
+
+    #[test]
+    fn request_fields_are_parsed() {
+        let r = parse(json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "reasoning_effort": "low",
+            "temperature": 0.5,
+            "top_p": 0.8,
+            "stop": "STOP",
+            "user": "sess-1"
+        }))
+        .unwrap();
+        assert!(r.stream);
+        assert_eq!(r.effort, "low");
+        assert_eq!(r.max_new, 8192);
+        assert_eq!(r.stops, vec!["STOP".to_string()]);
+        assert_eq!(r.session.as_deref(), Some("sess-1"));
+        assert_eq!(r.msgs.len(), 1);
+        assert_eq!(r.msgs[0].content, "hello");
+        assert_eq!(r.msgs[0].role, "user");
+        assert!((r.sampler.temperature - 0.5).abs() < 1e-6);
+        assert!((r.sampler.top_p - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bad_json_is_rejected() {
+        assert!(parse_chat_request(b"{nope", "high", &SamplerCfg::default()).is_err());
+        assert!(parse_chat_request(b"[1,2]", "high", &SamplerCfg::default()).is_err());
+    }
+
+    #[test]
+    fn stop_filter_holds_back_partial_sequence() {
+        let mut f = StopFilter::new(&["END".to_string()]);
+        assert_eq!(f.push("hello EN"), "hello ");
+        assert!(!f.hit());
+        assert_eq!(f.push("D and more"), "");
+        assert!(f.hit());
+        assert_eq!(f.text(), "hello ");
+        assert_eq!(f.push("later"), "");
+        assert_eq!(f.text(), "hello ");
+    }
+
+    #[test]
+    fn stop_filter_flushes_tail_when_no_stop_hits() {
+        let mut f = StopFilter::new(&["END".to_string()]);
+        // Only the last two characters can be the start of "END", so "a" goes out at once.
+        assert_eq!(f.push("abc"), "a");
+        assert!(!f.hit());
+        assert_eq!(f.finish(), "bc");
+        assert_eq!(f.text(), "abc");
+    }
+
+    #[test]
+    fn stop_filter_passes_text_when_no_stop_configured() {
+        let mut f = StopFilter::new(&[]);
+        assert_eq!(f.push("abc"), "abc");
+        assert_eq!(f.push("def"), "def");
+        assert_eq!(f.text(), "abcdef");
+    }
+
+    #[test]
+    fn stop_filter_uses_the_earliest_sequence() {
+        let stops = vec!["ZZ".to_string(), "bc".to_string()];
+        let mut f = StopFilter::new(&stops);
+        assert_eq!(f.push("abcZZ"), "a");
+        assert!(f.hit());
+        assert_eq!(f.text(), "a");
+    }
+
+    #[test]
+    fn stop_filter_handles_multi_byte_text() {
+        let stops = vec!["é!".to_string()];
+        let mut f = StopFilter::new(&stops);
+        let first = f.push("café");
+        assert!(!f.hit());
+        assert_eq!(first, "caf");
+        assert_eq!(f.push("!"), "");
+        assert!(f.hit());
+        assert_eq!(f.text(), "caf");
+    }
+
+    #[test]
+    fn finish_reason_is_length_only_at_the_limit() {
+        assert_eq!(finish_reason(false, 100, 100), "length");
+        assert_eq!(finish_reason(false, 99, 100), "stop");
+        assert_eq!(finish_reason(true, 100, 100), "stop");
+    }
+
+    #[test]
+    fn usage_includes_total_tokens() {
+        let mut s = Stats::default();
+        s.prompt_tokens = 12;
+        s.gen_tokens = 30;
+        let u = usage_json(&s);
+        assert_eq!(u["prompt_tokens"], 12);
+        assert_eq!(u["completion_tokens"], 30);
+        assert_eq!(u["total_tokens"], 42);
+        assert!(u["glint"]["tok_s"].is_number());
+    }
+
+    #[test]
+    fn status_lines_have_reason_phrases() {
+        assert_eq!(reason_phrase(200), "OK");
+        assert_eq!(reason_phrase(400), "Bad Request");
+        assert_eq!(reason_phrase(404), "Not Found");
+        assert_eq!(reason_phrase(503), "Service Unavailable");
     }
 }
 

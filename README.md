@@ -136,9 +136,15 @@ Both model repositories are public and not gated at the time of writing.
    recently used chats on disk. The app passes `glint_session=<chat id>` and calls
    `/v1/forget` when a chat is deleted.
 7. **Local API.** `glint serve` exposes `POST /v1/chat/completions` (streaming SSE and
-   non-streaming), `GET /v1/models`, `GET /v1/status`, `GET /v1/diag`,
+   non-streaming), `GET /v1/models`, `GET /health`, `GET /v1/status`, `GET /v1/diag`,
    `POST /v1/tune`, `POST /v1/cancel` and `POST /v1/forget`, bound to
-   `127.0.0.1:8377` by default. It has no authentication.
+   `127.0.0.1:8377` by default. It has no authentication. Chat requests accept
+   `stop` (one string or an array; generation stops at the first match and the stop
+   text is cut from the answer, never from the reasoning text),
+   `max_completion_tokens` as an alias for `max_tokens`, `reasoning_effort`,
+   `temperature` and `top_p`. Usage includes `total_tokens`, and `finish_reason`
+   is `length` at the token limit and `stop` otherwise. The request parser and
+   stop handling have unit tests (`cargo test -p glint`).
 
 Environment overrides used by the code: `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 `GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with

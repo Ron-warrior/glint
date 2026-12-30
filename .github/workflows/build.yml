@@ -13,7 +13,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "aarch64-linux-android,aarch64-unknown-linux-musl" }
       - name: Tests
-        run: cargo test --release -p glint-core
+        run: cargo test --release -p glint-core -p glint
       - name: Engine for Android (bionic, so it can load the Adreno OpenCL driver)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq clang lld unzip
