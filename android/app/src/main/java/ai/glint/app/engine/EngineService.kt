@@ -10,7 +10,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -47,35 +49,52 @@ class EngineService : Service() {
         )
         if (Prefs.threads(this) > 0) cmd += listOf("--threads", Prefs.threads(this).toString())
         if (budget > 0f) cmd += listOf("--budget-gb", budget.toString())
+        // The speed test writes the NPU share it chose to glint-tune.json next to
+        // the model. Pass it with the engine's --npu flag; when the NPU switch is
+        // off, "--npu off" keeps the engine on the Adreno GPU and the CPU.
+        if (!Prefs.npuEnabled(this)) {
+            cmd += listOf("--npu", "off")
+        } else {
+            val share = tunedNpuShare(this)
+            if (share > 0f) {
+                // The engine stores shares in 1/1000 steps (0.1%) and rejects a
+                // positive share below 0.0005. Round here to the same steps and
+                // pass "off" when it rounds to 0 or "1.000" (all rows) at 1.
+                val milli = Math.round(share * 1000f)
+                if (milli <= 0) {
+                    cmd += listOf("--npu", "off")
+                } else {
+                    cmd += listOf("--npu", String.format(Locale.US, "%.3f", milli / 1000f))
+                }
+            }
+        }
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         // lets the engine find the Adreno OpenCL driver and bundled QNN HTP NPU
         // libraries (it falls back to the CPU if it can't)
         val libDir = applicationInfo.nativeLibraryDir
         pb.environment()["LD_LIBRARY_PATH"] = "$libDir:/vendor/lib64:/system/vendor/lib64:/system/lib64"
-        // FastRPC looks for the Hexagon HTP skel library on this path. The app's
-        // native library dir works when world-readable; also try the shared
-        // /data/local/tmp location used by QNN sample apps.
-        val dspDir = File("/data/local/tmp/glint-qnn")
-        runCatching {
-            dspDir.mkdirs()
-            dspDir.setReadable(true, false)
-            dspDir.setExecutable(true, false)
-            for (name in listOf("libQnnHtpV73Skel.so", "libQnnHtpV73Stub.so", "libQnnHtpV73CalculatorStub.so")) {
-                val src = File(libDir, name)
-                val dst = File(dspDir, name)
-                if (src.exists() && (!dst.exists() || dst.length() != src.length())) {
-                    src.copyTo(dst, overwrite = true)
-                    dst.setReadable(true, false)
-                    dst.setExecutable(true, false)
-                }
-            }
-        }
+        // The engine dlopens libQnnHtp.so from the native library dir (it also
+        // checks this folder by itself; GLINT_QNN_LIB_DIR makes it explicit), and
+        // FastRPC looks for the bundled Hexagon skeleton (libQnnHtpV73Skel.so) on
+        // ADSP_LIBRARY_PATH. Nothing is copied to /data/local/tmp: an app cannot
+        // write there, and extractNativeLibs already puts the files in libDir.
+        pb.environment()["GLINT_QNN_LIB_DIR"] = libDir
         pb.environment()["ADSP_LIBRARY_PATH"] =
-            "${dspDir.absolutePath};$libDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
+            "$libDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
         pb.redirectOutput(File(filesDir, "engine.log"))
         proc = pb.start()
         wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "glint:engine").apply { acquire() }
+    }
+
+    /** NPU share the speed test wrote to glint-tune.json (0 when there is none). */
+    private fun tunedNpuShare(ctx: Context): Float {
+        val f = File(Paths.dir(ctx), "glint-tune.json")
+        val share = runCatching {
+            val j = JSONObject(f.readText())
+            if (j.optInt("version", 1) >= 3) j.optDouble("npu_share", 0.0) else 0.0
+        }.getOrDefault(0.0)
+        return if (share.isFinite() && share > 0.0) share.toFloat().coerceAtMost(1f) else 0f
     }
 
     /** Destroy the engine process and wait until it is gone. */
@@ -122,6 +141,8 @@ class EngineService : Service() {
     companion object {
         const val PORT = 8377
         const val CHANNEL = "engine"
+        /** True when this APK carries the QNN HTP runtime for the Hexagon NPU. */
+        fun hasQnnRuntime(ctx: Context): Boolean = File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").isFile
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, EngineService::class.java))
         }
@@ -155,6 +176,9 @@ object Prefs {
     fun effort(ctx: Context) = p(ctx).getString("effort", "high") ?: "high"
     fun setEffort(ctx: Context, e: String) = p(ctx).edit().putString("effort", e).apply()
     fun setBudget(ctx: Context, gb: Float) = p(ctx).edit().putFloat("budget_gb", gb).apply()
+    /** true (default): pass the tuned NPU share; false: start the engine with --npu off. */
+    fun npuEnabled(ctx: Context) = p(ctx).getBoolean("npu_enabled", true)
+    fun setNpuEnabled(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("npu_enabled", v).apply()
     fun keepScreenOn(ctx: Context) = p(ctx).getBoolean("keep_screen_on", true)
     fun setKeepScreenOn(ctx: Context, v: Boolean) = p(ctx).edit().putBoolean("keep_screen_on", v).apply()
 }

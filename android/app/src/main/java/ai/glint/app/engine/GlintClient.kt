@@ -38,6 +38,8 @@ object GlintClient {
         val flashSwapGb: Double = 0.0,
         val gpuShare: Double = 0.0,
         val npuShare: Double = 0.0,
+        // set when QNN loaded but a run-time error disabled the NPU (share is 0 then)
+        val npuDisabledReason: String? = null,
         // speed test
         val tuneState: String = "",
         val tuneMessage: String = "",
@@ -70,6 +72,8 @@ object GlintClient {
                 flashSwapGb = live?.optDouble("flash_swap_gb") ?: 0.0,
                 gpuShare = live?.optDouble("gpu_share") ?: 0.0,
                 npuShare = live?.optDouble("npu_share") ?: 0.0,
+                npuDisabledReason = live?.takeIf { !it.isNull("npu_disabled_reason") }
+                    ?.optString("npu_disabled_reason")?.takeIf { it.isNotEmpty() },
                 tuneState = tune?.optString("state") ?: "",
                 tuneMessage = tune?.optString("message") ?: "",
                 tuneText = tune?.optString("text") ?: "",
@@ -95,7 +99,7 @@ object GlintClient {
         }
     }
 
-    /** Start the on-device speed test (tunes flash, cores and GPU, then times a short reply). */
+    /** Start the on-device speed test (tunes flash, cores, GPU and NPU, then times a short reply). */
     suspend fun startTune() = withContext(Dispatchers.IO) {
         runCatching {
             val c = URL("$BASE/v1/tune").openConnection() as HttpURLConnection

@@ -148,7 +148,7 @@ fun SpeedTestPanel(vm: ChatViewModel) {
         when (s.tuneState) {
             "running" -> {
                 Big("Measuring…")
-                Small(s.tuneMessage.ifEmpty { "Storage, cores, GPU and NPU, then a short reply. About 2 minutes; keep Glint open." })
+                Small(s.tuneMessage.ifEmpty { "Storage, cores, GPU, NPU (when bundled), then a short reply. About 2 minutes; keep Glint open." })
             }
             "done" -> {
                 Big("Tuned for this phone")
@@ -172,7 +172,7 @@ fun SpeedTestPanel(vm: ChatViewModel) {
             }
             else -> {
                 Big("Tune Glint to your phone")
-                Small("Measures flash reads, the X4/A720 cores, the Adreno GPU and the Hexagon NPU, picks the fastest settings, and times a short reply.")
+                Small("Measures flash reads, the X4/A720 cores, the Adreno GPU and, when the QNN libraries are bundled, the Hexagon NPU; applies the best settings and times a short reply.")
                 Spacer(Modifier.height(8.dp))
                 Chip(if (s.state == "ready") "Run speed test" else "Waiting for the engine…") {
                     if (s.state == "ready") scope.launch { GlintClient.startTune() }

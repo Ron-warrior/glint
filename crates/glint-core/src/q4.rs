@@ -10,6 +10,7 @@
 
 use crate::num::{f16_table, fp16_round};
 use crate::pool::Pool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const GS: usize = 256;
 
@@ -83,8 +84,12 @@ fn quant_row(row: &[f32], q: &mut [i8], gsum: &mut [i32]) -> f32 {
     let s = fp16_round((amax / 127.0).max(2f32.powi(-24)));
     for b in 0..k / 32 {
         for j in 0..16 {
-            let e = (row[b * 32 + 2 * j] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
-            let o = (row[b * 32 + 2 * j + 1] / s).round_ties_even().clamp(-127.0, 127.0) as i8;
+            let e = (row[b * 32 + 2 * j] / s)
+                .round_ties_even()
+                .clamp(-127.0, 127.0) as i8;
+            let o = (row[b * 32 + 2 * j + 1] / s)
+                .round_ties_even()
+                .clamp(-127.0, 127.0) as i8;
             q[b * 32 + j] = e;
             q[b * 32 + 16 + j] = o;
         }
@@ -97,7 +102,15 @@ fn quant_row(row: &[f32], q: &mut [i8], gsum: &mut [i32]) -> f32 {
 
 impl QAct {
     pub fn new() -> QAct {
-        QAct { t: 0, k: 0, xq: Vec::new(), xs: Vec::new(), gsum: Vec::new(), xq2: Vec::new(), gsum2: Vec::new() }
+        QAct {
+            t: 0,
+            k: 0,
+            xq: Vec::new(),
+            xs: Vec::new(),
+            gsum: Vec::new(),
+            xq2: Vec::new(),
+            gsum2: Vec::new(),
+        }
     }
     fn alloc(&mut self, t: usize, k: usize) {
         self.t = t;
@@ -114,7 +127,11 @@ impl QAct {
         self.alloc(t, k);
         let g = k / GS;
         for ti in 0..t {
-            let s = quant_row(&x[ti * k..(ti + 1) * k], &mut self.xq[ti * k..(ti + 1) * k], &mut self.gsum[ti * g..(ti + 1) * g]);
+            let s = quant_row(
+                &x[ti * k..(ti + 1) * k],
+                &mut self.xq[ti * k..(ti + 1) * k],
+                &mut self.gsum[ti * g..(ti + 1) * g],
+            );
             self.xs[ti] = s;
         }
         self.finish_pairs();
@@ -151,8 +168,13 @@ impl QAct {
         for p in 0..pairs {
             for g in 0..groups {
                 let g0 = self.gsum[2 * p * groups + g] as f32;
-                let g1 = if 2 * p + 1 < t { self.gsum[(2 * p + 1) * groups + g] as f32 } else { 0.0 };
-                self.gsum2[(p * groups + g) * 4..(p * groups + g) * 4 + 4].copy_from_slice(&[g0, g1, g0, g1]);
+                let g1 = if 2 * p + 1 < t {
+                    self.gsum[(2 * p + 1) * groups + g] as f32
+                } else {
+                    0.0
+                };
+                self.gsum2[(p * groups + g) * 4..(p * groups + g) * 4 + 4]
+                    .copy_from_slice(&[g0, g1, g0, g1]);
             }
         }
         self.xq2.resize(pairs * k * 2, 0);
@@ -179,7 +201,15 @@ impl QAct {
         }
     }
     pub fn view(&self) -> QActView<'_> {
-        QActView { t: self.t, k: self.k, xq: &self.xq, xs: &self.xs, gsum: &self.gsum, xq2: &self.xq2, gsum2: &self.gsum2 }
+        QActView {
+            t: self.t,
+            k: self.k,
+            xq: &self.xq,
+            xs: &self.xs,
+            gsum: &self.gsum,
+            xq2: &self.xq2,
+            gsum2: &self.gsum2,
+        }
     }
 }
 
@@ -212,6 +242,50 @@ pub fn matmul(pool: &Pool, w: &Q4, a: &QAct, out: &mut [f32]) {
     matmul_view(pool, w, &a.view(), out)
 }
 
+/// Matmuls where `npu::split` handed back rows for the NPU but
+/// `npu::Pending::finish()` then returned false, so those tail rows were
+/// recomputed on the CPU. This is a defensive guard only: `split` runs
+/// `QnnGraph_execute` synchronously and holds the NPU state lock until
+/// `finish`, so in normal operation `finish` returns true. A failed
+/// `QnnGraph_execute` is different: `npu::split` returns None, no launch is
+/// counted, and the normal CPU/GPU path computes all rows. The NPU is opt-in
+/// (the caller enables it after the CPU-vs-NPU check); this counter lets
+/// diagnostics tell a real NPU result from a quiet CPU fallback.
+static NPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of matmuls whose NPU tail rows were recomputed on the CPU because
+/// `npu::Pending::finish()` returned false (defensive guard; not expected to
+/// trigger).
+pub fn npu_fallbacks() -> u64 {
+    NPU_FALLBACKS.load(Ordering::Relaxed)
+}
+
+/// Compute rows `[r0, r1)` of `out` on the CPU thread pool. Used for the CPU
+/// share of a matmul (rows before the accelerator range) and to recompute NPU
+/// tail rows if `finish()` returns false. For the GPU path the GPU job is still
+/// running on rows `[r0, w.n)` while these rows are computed. For the NPU path
+/// `QnnGraph_execute` has already finished (it is synchronous) and
+/// `Pending::finish` writes rows `[r0, w.n)` after these rows are computed.
+fn run_cpu_rows(
+    pool: &Pool,
+    w: &Q4,
+    a: &QActView,
+    r0: usize,
+    r1: usize,
+    out: *mut f32,
+    rows_per_task: usize,
+) {
+    debug_assert!(r0 <= r1 && r1 <= w.n);
+    let tasks = (r1 - r0).div_ceil(rows_per_task);
+    let outp = SendPtr(out);
+    pool.run(tasks, |task| {
+        let s = r0 + task * rows_per_task;
+        let e = (s + rows_per_task).min(r1);
+        let o = outp;
+        unsafe { kernel_rows(w, a, s, e, o.0) }
+    });
+}
+
 fn matmul_view(pool: &Pool, w: &Q4, a: &QActView, out: &mut [f32]) {
     assert_eq!(a.k, w.k, "k mismatch");
     assert!(a.t <= MAX_T);
@@ -220,42 +294,53 @@ fn matmul_view(pool: &Pool, w: &Q4, a: &QActView, out: &mut [f32]) {
         let mut tok0 = 0;
         while tok0 < a.t {
             let t = TILE_T.min(a.t - tok0);
-            matmul_view(pool, w, &a.sub(tok0, t), &mut out[tok0 * w.n..(tok0 + t) * w.n]);
+            matmul_view(
+                pool,
+                w,
+                &a.sub(tok0, t),
+                &mut out[tok0 * w.n..(tok0 + t) * w.n],
+            );
             tok0 += t;
         }
         return;
     }
     let rows_per_task = if a.t == 1 { 32 } else { 16 };
-    // the Hexagon NPU (if enabled) takes the tail rows; otherwise the Adreno
-    // GPU may, and the big cores do the rest
+    // The Hexagon NPU (if enabled) takes the tail rows [r0, n); otherwise the
+    // Adreno GPU may, and the big cores do the rest. The NPU and GPU never
+    // take the same matmul: if npu::split returned a job, gpu::split is not
+    // called.
     let npu = crate::npu::split(w, a);
-    let gpu = if npu.is_some() { None } else { crate::gpu::split(w, a) };
+    let gpu = if npu.is_some() {
+        None
+    } else {
+        crate::gpu::split(w, a)
+    };
     let n_cpu = npu
         .as_ref()
         .map(|(r0, _)| *r0)
         .or_else(|| gpu.as_ref().map(|g| g.0))
         .unwrap_or(w.n);
-    let tasks = n_cpu.div_ceil(rows_per_task);
-    let outp = SendPtr(out.as_mut_ptr());
-    pool.run(tasks, |task| {
-        let r0 = task * rows_per_task;
-        let r1 = (r0 + rows_per_task).min(n_cpu);
-        let o = outp;
-        unsafe { kernel_rows(w, a, r0, r1, o.0) }
-    });
-    if let Some((r0, job)) = npu {
-        if !job.finish(out) {
-            // NPU execution failed: recompute its rows on the CPU.
-            let tasks = (w.n - r0).div_ceil(rows_per_task);
-            pool.run(tasks, |task| {
-                let s = r0 + task * rows_per_task;
-                let e = (s + rows_per_task).min(w.n);
-                let o = outp;
-                unsafe { kernel_rows(w, a, s, e, o.0) }
-            });
+    run_cpu_rows(pool, w, a, 0, n_cpu, out.as_mut_ptr(), rows_per_task);
+    match npu {
+        Some((r0, job)) => {
+            // npu::split already ran the synchronous QnnGraph_execute and
+            // returned before the CPU rows above: the NPU rows and the CPU
+            // rows run one after the other, not in parallel. `finish` only
+            // adds the exact correction to the NPU partial sums and writes
+            // rows [r0, n) of `out`. Its false return is a defensive guard
+            // only (split holds the NPU state lock until finish); if it
+            // happens, those rows are recomputed on the CPU and counted in
+            // NPU_FALLBACKS.
+            if !job.finish(out) {
+                NPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                run_cpu_rows(pool, w, a, r0, w.n, out.as_mut_ptr(), rows_per_task);
+            }
         }
-    } else if let Some((_, finish)) = gpu {
-        finish(out);
+        None => {
+            if let Some((_, finish)) = gpu {
+                finish(out);
+            }
+        }
     }
 }
 
@@ -303,7 +388,15 @@ unsafe fn kernel_rows(w: &Q4, a: &QActView, r0: usize, r1: usize, out: *mut f32)
                 let o1 = tab.get(*w.offset.add((r + 1) * g + gi));
                 let sv = [s0, s0, s1, s1];
                 let ov = [o0, o0, o1, o1];
-                group_mmla(c0.add(gi * GS / 2), c1.add(gi * GS / 2), a, gi, vld1q_f32(sv.as_ptr()), vld1q_f32(ov.as_ptr()), &mut acc4[..pairs]);
+                group_mmla(
+                    c0.add(gi * GS / 2),
+                    c1.add(gi * GS / 2),
+                    a,
+                    gi,
+                    vld1q_f32(sv.as_ptr()),
+                    vld1q_f32(ov.as_ptr()),
+                    &mut acc4[..pairs],
+                );
             }
             for p in 0..pairs {
                 let v = acc4[p];
@@ -487,7 +580,11 @@ pub fn matmul_reference(w: &Q4, x: &[f32], t: usize) -> Vec<f32> {
             for c in 0..w.k {
                 let b = c / 32;
                 let j = c % 32;
-                let idx = if j % 2 == 0 { b * 32 + j / 2 } else { b * 32 + 16 + j / 2 };
+                let idx = if j % 2 == 0 {
+                    b * 32 + j / 2
+                } else {
+                    b * 32 + 16 + j / 2
+                };
                 s += row[c] as f64 * (a.xq[ti * w.k + idx] as f64 * a.xs[ti] as f64);
             }
             out[ti * w.n + r] = s as f32;
@@ -502,8 +599,65 @@ mod tests {
     use crate::num::f32_to_f16;
     #[test]
     fn kernel_matches_reference() {
-        for &(n, k, t) in &[(37usize, 512usize, 3usize), (36, 768, 2), (35, 256, 1), (40, 512, 5), (33, 256, 16), (37, 512, 37), (34, 768, 33)] {
-        let mut seed = 12345u64;
+        for &(n, k, t) in &[
+            (37usize, 512usize, 3usize),
+            (36, 768, 2),
+            (35, 256, 1),
+            (40, 512, 5),
+            (33, 256, 16),
+            (37, 512, 37),
+            (34, 768, 33),
+        ] {
+            let mut seed = 12345u64;
+            let mut rnd = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let packed: Vec<u8> = (0..n * k / 2).map(|_| rnd() as u8).collect();
+            let scale: Vec<u16> = (0..n * k / GS)
+                .map(|_| f32_to_f16(0.001 + (rnd() % 100) as f32 * 1e-4))
+                .collect();
+            let offset: Vec<u16> = (0..n * k / GS)
+                .map(|_| f32_to_f16(-7.5 + (rnd() % 100) as f32 * 0.01))
+                .collect();
+            let w = Q4 {
+                n,
+                k,
+                packed: packed.as_ptr(),
+                scale: scale.as_ptr(),
+                offset: offset.as_ptr(),
+            };
+            let x: Vec<f32> = (0..t * k)
+                .map(|_| ((rnd() % 2001) as f32 - 1000.0) / 300.0)
+                .collect();
+            let reference = matmul_reference(&w, &x, t);
+            let pool = Pool::new(3);
+            let mut a = QAct::new();
+            a.quantize(&x, t, k);
+            let mut out = vec![0f32; t * n];
+            matmul(&pool, &w, &a, &mut out);
+            for i in 0..t * n {
+                let d = (out[i] - reference[i]).abs();
+                assert!(
+                    d <= 1e-4 * reference[i].abs().max(1.0),
+                    "n={n} t={t} i={i} {} vs {}",
+                    out[i],
+                    reference[i]
+                );
+            }
+        }
+    }
+
+    /// The defensive NPU fallback (`Pending::finish` returning false) and the
+    /// normal CPU-share path both use `run_cpu_rows`. Check that it writes
+    /// exactly rows [r0, n) and leaves the rows owned by the accelerator
+    /// untouched.
+    #[test]
+    fn cpu_row_fallback_writes_only_the_tail_rows() {
+        let (n, k, t) = (70usize, 256usize, 2usize);
+        let mut seed = 0x5EED_1234u64;
         let mut rnd = || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -511,20 +665,46 @@ mod tests {
             seed
         };
         let packed: Vec<u8> = (0..n * k / 2).map(|_| rnd() as u8).collect();
-        let scale: Vec<u16> = (0..n * k / GS).map(|_| f32_to_f16(0.001 + (rnd() % 100) as f32 * 1e-4)).collect();
-        let offset: Vec<u16> = (0..n * k / GS).map(|_| f32_to_f16(-7.5 + (rnd() % 100) as f32 * 0.01)).collect();
-        let w = Q4 { n, k, packed: packed.as_ptr(), scale: scale.as_ptr(), offset: offset.as_ptr() };
-        let x: Vec<f32> = (0..t * k).map(|_| ((rnd() % 2001) as f32 - 1000.0) / 300.0).collect();
+        let scale: Vec<u16> = (0..n * k / GS)
+            .map(|_| f32_to_f16(0.001 + (rnd() % 100) as f32 * 1e-4))
+            .collect();
+        let offset: Vec<u16> = (0..n * k / GS)
+            .map(|_| f32_to_f16(-7.5 + (rnd() % 100) as f32 * 0.01))
+            .collect();
+        let w = Q4 {
+            n,
+            k,
+            packed: packed.as_ptr(),
+            scale: scale.as_ptr(),
+            offset: offset.as_ptr(),
+        };
+        let x: Vec<f32> = (0..t * k)
+            .map(|_| ((rnd() % 2001) as f32 - 1000.0) / 300.0)
+            .collect();
         let reference = matmul_reference(&w, &x, t);
         let pool = Pool::new(3);
         let mut a = QAct::new();
         a.quantize(&x, t, k);
-        let mut out = vec![0f32; t * n];
-        matmul(&pool, &w, &a, &mut out);
-        for i in 0..t * n {
-            let d = (out[i] - reference[i]).abs();
-            assert!(d <= 1e-4 * reference[i].abs().max(1.0), "n={n} t={t} i={i} {} vs {}", out[i], reference[i]);
-        }
+        let r0 = 64usize;
+        let mut out = vec![f32::NAN; t * n];
+        run_cpu_rows(&pool, &w, &a.view(), r0, n, out.as_mut_ptr(), 16);
+        for ti in 0..t {
+            for r in 0..n {
+                let got = out[ti * n + r];
+                if r < r0 {
+                    assert!(
+                        got.is_nan(),
+                        "fallback overwrote row {r} ti={ti} outside [{r0}, {n})"
+                    );
+                } else {
+                    let want = reference[ti * n + r];
+                    let d = (got - want).abs();
+                    assert!(
+                        d <= 1e-4 * want.abs().max(1.0),
+                        "fallback n={n} t={t} ti={ti} r={r}: {got} vs {want}"
+                    );
+                }
+            }
         }
     }
 }

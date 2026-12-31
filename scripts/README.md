@@ -8,8 +8,8 @@ Shared Android build and release steps copied from
 | --- | --- | --- |
 | `version.sh` | `bin/version.sh` | none |
 | `apk-publish.sh` | `bin/apk-publish.sh` | none |
-| `apk-build.sh` | `bin/apk-build.sh` | glint's engine is a Rust binary, not a library: `--rust-bin glint` cross-compiles the binary (release profile, NDK clang, API 29 default) and `--engine <path>` installs a prebuilt bionic binary, both as `jniLibs/arm64-v8a/libglint.so`; the `--rust-lib` option is removed. Runs `./gradlew` when the repo has a wrapper, otherwise `gradle`. Debug output is named `<app>-<version>-debug.apk` so a debug APK cannot be published by accident; release output keeps the kit name `<app>-<version>.apk`. Prints the APK byte size. Reports only whether the `GLINT_KEYSTORE_*` variables are set, never their values. When `QNN_SDK_ROOT` is set, calls `stage-qnn.sh` to bundle the proprietary Qualcomm QNN HTP libraries for the Hexagon NPU. |
-| `stage-qnn.sh` | glint | Copies the aarch64-android QNN HTP libraries and the Hexagon v73 skel from a Qualcomm AI Engine Direct SDK into `jniLibs/arm64-v8a` (the SDK is not redistributed here). |
+| `apk-build.sh` | `bin/apk-build.sh` | glint's engine is a Rust binary, not a library: `--rust-bin glint` cross-compiles the binary (release profile, NDK clang, API 29 default) and `--engine <path>` installs a prebuilt bionic binary, both as `jniLibs/arm64-v8a/libglint.so`; the `--rust-lib` option is removed. Runs `./gradlew` when the repo has a wrapper, otherwise `gradle`. Debug output is named `<app>-<version>-debug.apk` so a debug APK cannot be published by accident; release output keeps the kit name `<app>-<version>.apk`. Prints the APK byte size. Reports only whether the `GLINT_KEYSTORE_*` variables are set, never their values. When `QNN_SDK_ROOT` is set, calls `stage-qnn.sh` to bundle the proprietary Qualcomm QNN HTP libraries for the Hexagon NPU; when it is unset, previously staged `libQnn*.so` and `libc++_shared.so` are removed from `jniLibs` so they are not packaged by accident. |
+| `stage-qnn.sh` | glint | Copies the QNN HTP runtime for Hexagon v73 from a Qualcomm AI Engine Direct (QAIRT) SDK into `jniLibs/arm64-v8a`: required are `lib/aarch64-android/{libQnnHtp.so,libQnnHtpPrepare.so,libQnnHtpV73Stub.so}` and `lib/hexagon-v73/unsigned/libQnnHtpV73Skel.so`; the script fails with a clear error if any is missing. `libQnnSystem.so` and `libQnnHtpNetRunExtensions.so` are copied when present, and `libc++_shared.so` is copied from the NDK when it can be found (`ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `NDK_HOME` or `GLINT_LIBCXX_SHARED`). Accepts the SDK root or a parent folder with one version folder. The SDK is not redistributed here. |
 | `selftest.sh` | `tests/selftest.sh` | paths adjusted to `scripts/`; example versions updated |
 
 ## Usage
@@ -19,6 +19,9 @@ From the repository root:
 ```sh
 # debug APK with the engine cross-compiled from Rust (needs NDK + rust target)
 bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint
+
+# debug APK with the Hexagon NPU runtime from a local QNN SDK (proprietary; not in the repo)
+QNN_SDK_ROOT=/path/to/qairt bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint
 
 # release APK with the engine cross-compiled (signed only when the
 # GLINT_KEYSTORE_* variables are exported; debug-signed otherwise)

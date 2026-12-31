@@ -20,7 +20,8 @@ is the latest release (v0.3.6). All releases are on the
 - `glint-core` engine: `.glint` container, Q4/INT8 kernels (NEON SDOT and i8mm SMMLA),
   layer streaming with an in-RAM residency plan, KV cache with session save/load,
   DFlash-2 speculative decoding plus an n-gram fallback, OpenCL GPU offload, and
-  Hexagon NPU (QNN HTP) offload for the Poco F6's v73 NPU.
+  optional Hexagon NPU (QNN HTP) offload code for the Poco F6's v73 NPU (in `main`
+  after v0.3.6; not yet run on a phone, see [docs/NPU.md](docs/NPU.md)).
 - `glint` CLI and local OpenAI-compatible HTTP server: `convert`, `chat`, `serve`,
   `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `nputest`, `kbench`, `tokenize`,
   `logits`. Unit tests cover `glint-core` and the server (`cargo test --release
@@ -46,12 +47,15 @@ is the latest release (v0.3.6). All releases are on the
 
 **Not done, or limited**
 
-- The vision encoder is not implemented and not run. The Hexagon NPU path needs the
-  proprietary Qualcomm QNN HTP runtime libraries, which are not in this repository:
-  build the APK with `QNN_SDK_ROOT=...` (`scripts/stage-qnn.sh`) or point
-  `GLINT_QNN_LIB` at `libQnnHtp.so`. Without them `glint diag` reports the NPU as
-  unavailable and the engine stays on CPU/GPU. `glint nputest` and the speed test
-  validate the NPU only on a real phone; the repository has no phone result yet.
+- The vision encoder is not implemented and not run. The NPU code is in `main`
+  after v0.3.6 and is not in the v0.3.6 APK or any release. The Hexagon NPU path
+  needs the proprietary Qualcomm QNN HTP runtime libraries, which are not in this
+  repository: build the APK with `QNN_SDK_ROOT=...` (`scripts/stage-qnn.sh`) or
+  point `GLINT_QNN_LIB` at `libQnnHtp.so`. Without them `glint diag` reports the
+  NPU as unavailable and the engine stays on CPU/GPU. The NPU path has not run on
+  a phone in this repository: `glint nputest`, `glint diag`, the app Speed test and
+  the CPU-vs-NPU check against the `3e-3` threshold still need a Poco F6; see
+  [docs/NPU.md](docs/NPU.md).
 - Release APKs are signed by CI with a private key kept outside the repository, only
   in GitHub Actions secrets. The signing key changed in v0.3.5: builds up to v0.3.4
   were signed with a key that was public in the repository and must not be trusted,
@@ -141,17 +145,29 @@ Both model repositories are public and not gated at the time of writing.
    and big cores; it is only enabled when tuning stored a positive GPU share after a
    CPU-vs-GPU check passed (max relative error must stay below `1e-4`). The NPU path
    loads Qualcomm QNN HTP at runtime (`libQnnHtp.so`, bundled from the QNN SDK or set
-   with `GLINT_QNN_LIB`) and splits multi-token matmul output rows between NPU and big
-   cores. Each 256-column group becomes a symmetric INT4 (unpacked int8, bitwidth 4)
-   per-channel MatMul with updateable static weights; Meta's fractional fp16 offset is
-   applied exactly by an fp32 CPU correction `(8 + off) * s * sum(xq)`, and up to four
-   fp16 partial sums per matrix are summed on the CPU in fp32. Graph shapes are built
-   once and weights stream into them with `QnnTensor_updateGraphTensors`. The LM head
-   (202k rows) and single-token decode stay on the CPU. Tuning only stores a positive
-   NPU share after a CPU-vs-NPU check passed (max relative error must stay below `3e-3`,
-   because HTP matrix outputs are fp16); the speed test compares the NPU, GPU and CPU
-   estimates and enables one accelerator at a time. The bionic Android build is the
-   one that can load the vendor OpenCL driver and bundled QNN libraries; the static
+   with `GLINT_QNN_LIB`) and, for shapes with 2–16 tokens, `k` a multiple of 256 and at
+   most 100,000 rows, gives up to the chosen share of multi-token matmul output rows to
+   the NPU and keeps the rest on the CPU (the NPU takes the tail rows, rounded down to a
+   multiple of 64; a share of 0.999 or more takes all rows). The NPU execute is
+   synchronous, so the NPU rows finish before the CPU rows start; they do not run in
+   parallel. Each 256-column group becomes a
+   symmetric INT4 (unpacked int8, bitwidth 4) per-channel MatMul with updateable
+   static weights; Meta's fractional fp16 offset is applied exactly by an fp32 CPU
+   correction `(8 + off) * s * sum(xq)`, and up to four fp16 partial sums per matrix
+   are summed on the CPU in fp32. Graph shapes are built once and weights stream into
+   them with `QnnTensor_updateGraphTensors` followed by `QnnGraph_finalize`. The LM
+   head (202,048 rows) and single-token decode stay on the CPU. Tuning only stores a
+   positive NPU share after the CPU-vs-NPU check (max relative error must stay below
+   `3e-3`, because HTP matrix outputs are fp16), the split timing ran every expected
+   NPU matmul with no QNN error, and the speed comparisons passed; the
+   speed test compares the NPU, GPU and CPU estimates and enables one accelerator at a
+   time. A graph that fails to build is marked failed for that shape. A failed QNN
+   weight update or execute disables the NPU path for the rest of the run; those rows
+   run on the CPU (the GPU is off while the NPU is on). This NPU path has not been run
+   on a phone in this repository and has no measured speed or accuracy result; see
+   [docs/NPU.md](docs/NPU.md) for what is proven and what needs the phone. The bionic
+   Android build is the one that can load the vendor OpenCL driver and bundled QNN
+   libraries; the static
    musl build is the fallback for Termux / adb shell. A watchdog checks swapped memory
    every 15 s and lowers the RAM plan by the swapped amount + 0.5 GB (down to the
    minimum plan) when it exceeds 0.25 GB. Neither accelerator is used unless the speed
@@ -192,8 +208,11 @@ Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
 `glint serve`; `--token` overrides it), `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 `GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with
 `--seed N` for repeatable sampling), `GLINT_TEXT` for `glint logits`,
-`GLINT_QNN_LIB` / `GLINT_QNN_LIB_DIR` (path to `libQnnHtp.so` or its directory),
-`GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
+`GLINT_QNN_LIB` (path to `libQnnHtp.so` or its folder: a value ending in `.so` or
+containing `.so.` is used as the file, any other value gets `/libQnnHtp.so` added; tried
+first, and the default search list is still tried if it cannot be loaded),
+`GLINT_QNN_LIB_DIR` (folder that holds `libQnnHtp.so`, tried after `GLINT_QNN_LIB` and
+before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
 
 ## Layout
 
@@ -211,7 +230,8 @@ Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
   `apk-publish.sh`) used by local builds and CI, plus `stage-qnn.sh` to bundle the
   proprietary Qualcomm QNN HTP libraries when `QNN_SDK_ROOT` is set.
 - `docs/BENCHMARKS.md` — commands to measure speed on a Poco F6 and an empty results
-  table.
+  table. [docs/NPU.md](docs/NPU.md) — Hexagon NPU (QNN HTP) libraries, build steps,
+  and the phone commands (`nputest`, `diag`, Speed test, CPU-vs-NPU check).
 - `tools/reference.py` — independent NumPy reference for the text forward pass.
 - `.github/workflows/` — `build.yml` (engines + APK via `scripts/apk-build.sh`; signs
   with the release key when the secrets are set, debug signing otherwise),
@@ -301,8 +321,14 @@ bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
 
 # Optional: bundle the Hexagon NPU runtime (proprietary QNN SDK, not in the repo).
-# stage-qnn.sh copies the aarch64-android QNN HTP libraries and the Hexagon v73
-# skel library into jniLibs; without them the APK stays on CPU/GPU.
+# The SDK must contain lib/aarch64-android/libQnnHtp.so, libQnnHtpPrepare.so and
+# libQnnHtpV73Stub.so plus lib/hexagon-v73/unsigned/libQnnHtpV73Skel.so;
+# stage-qnn.sh fails if any is missing and also copies libc++_shared.so from the NDK
+# when it finds it. A plain Gradle build with QNN_SDK_ROOT set packages the same
+# libraries (and libc++_shared.so when it finds it) when QNN_SDK_ROOT is the SDK
+# version folder or a folder that holds exactly one version folder; an incomplete or
+# ambiguous SDK logs a warning and builds without QNN. Without QNN_SDK_ROOT the APK
+# stays on CPU/GPU. See docs/NPU.md.
 QNN_SDK_ROOT=/path/to/qairt bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 
 # Optional static musl engine for Termux / adb shell:
@@ -425,8 +451,9 @@ GLINT_TEXT="The capital of France is" target/release/glint logits model/glimmer-
 The table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) is empty on purpose until real
 numbers are measured on a phone.
 
-- **Speed:** no tokens/s, prefill speed, drafter acceptance/speedup or GPU-share gain
-  is recorded in this repository, on the Poco F6 or any other phone.
+- **Speed:** no tokens/s, prefill speed, drafter acceptance/speedup, GPU-share gain
+  or NPU-share gain is recorded in this repository, on the Poco F6 or any other
+  phone.
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md) gives the exact commands: the app's Speed
   test, `glint bench <model> --json` (one JSON object with prefill and decode
   tokens/s, accepted/drafted counts, streaming read speed, plan numbers, thread
@@ -435,17 +462,22 @@ numbers are measured on a phone.
 - **Accuracy:** no full-model perplexity, task score or stored full-model comparison
   against `tools/reference.py` or a bf16 reference exists in this repository. The
   stored tests cover the Q4 kernel against a scalar fp32 reference, KV session
-  round-trip, f16 conversion, QNN FFI layout, NPU weight staging + correction math,
-  server request parsing and optional token auth; the GPU self-test compares the GPU
-  path with the CPU path and only enables the GPU when the max relative error is below
-  `1e-4`; the NPU self-test does the same with a `3e-3` threshold because HTP matrix
-  outputs are fp16.
+  round-trip, f16 conversion, QNN FFI layout and init gates against public QNN headers
+  and mock interface tables, NPU weight staging + correction math, a mock-backend
+  end-to-end NPU graph/weight-update/row-split test, diag/nputest failure rules, server
+  request parsing, optional token auth and honest `/v1/status` NPU fields. The GPU and NPU checks in
+  `glint_core::diag` compare the accelerator path with the CPU path and accept it
+  only when the max relative error is below `1e-4` (GPU) or `3e-3` (NPU, because
+  HTP matrix outputs are fp16). Those unit, layout and mock-backend tests ran on a
+  CPU-only machine; neither accelerator check has run on a phone here.
 - **Other devices:** only the Poco F6 / Redmi Turbo 3 (12 GB) is the stated target.
   Snapdragon kernels, GPU tuning, thermal throttling, battery use and HyperOS
   behaviour on other phones or versions are untested.
 - **Vision and NPU:** image/video input is not supported. The Hexagon NPU path is
-  implemented and has a self-test, but its speed, accuracy and thermal behaviour on a
-  Poco F6 are not measured yet; numbers stay out of the table until measured.
+  in `main` after v0.3.6 but has not been run on a phone in this repository. Its
+  speed, full-model accuracy, thermal behaviour and the real CPU-vs-NPU error
+  against the `3e-3` threshold are not measured; numbers stay out of the table
+  until measured. See [docs/NPU.md](docs/NPU.md).
 - **Security:** `glint serve` has optional bearer-token authentication (`--token` or
   `GLINT_TOKEN`), off by default, and no TLS or rate limiting. The token is sent in
   plain HTTP; use it only on localhost or a trusted network. The server binds

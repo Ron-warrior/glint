@@ -18,6 +18,12 @@
 # This script only reports whether those variables are set; it never prints
 # their values and never reads or stores the keystore.
 #
+# QNN NPU runtime (optional): when QNN_SDK_ROOT points at a Qualcomm AI Engine
+# Direct (QAIRT) SDK with the aarch64-android and hexagon-v73 libraries,
+# scripts/stage-qnn.sh copies them next to libglint.so so the app can load the
+# Hexagon NPU backend. Without QNN_SDK_ROOT the APK stays on CPU/GPU and any
+# libQnn*.so left in jniLibs by an earlier build is removed.
+#
 # Needs: JDK 17, Android SDK, and for --rust-bin: the Rust target
 # aarch64-linux-android plus the Android NDK. Tool folders default to
 # /tmp/tools/{jdk,android-sdk,ndk}; override JAVA_HOME, ANDROID_HOME and
@@ -39,7 +45,7 @@ while [ $# -gt 0 ]; do
         --mode) MODE=${2:?}; shift 2 ;;
         --out) OUT=${2:?}; shift 2 ;;
         --api) API=${2:?}; shift 2 ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -86,8 +92,19 @@ fi
 }
 # Optional: bundle the Qualcomm QNN HTP runtime for the Hexagon NPU when a QNN
 # SDK is provided (it is proprietary and not in this repository).
-if [ -n "${QNN_SDK_ROOT:-}" ] && [ -f "$ROOT/scripts/stage-qnn.sh" ]; then
-    bash "$ROOT/scripts/stage-qnn.sh" "$QNN_SDK_ROOT" "$ENGINE_DEST"
+if [ -n "${QNN_SDK_ROOT:-}" ]; then
+    STAGE_QNN="$HERE/stage-qnn.sh"
+    [ -f "$STAGE_QNN" ] || { echo "QNN_SDK_ROOT is set but $STAGE_QNN is missing" >&2; exit 1; }
+    bash "$STAGE_QNN" "$QNN_SDK_ROOT" "$ENGINE_DEST"
+else
+    # Keep the APK consistent: do not package QNN libraries staged by an old build.
+    shopt -s nullglob
+    stale=("$ENGINE_DEST"/libQnn*.so "$ENGINE_DEST/libc++_shared.so")
+    shopt -u nullglob
+    if [ "${#stale[@]}" -gt 0 ]; then
+        rm -f "${stale[@]}"
+        echo "qnn: not bundled (QNN_SDK_ROOT is not set); removed ${#stale[@]} previously staged QNN libraries"
+    fi
 fi
 
 GRADLE_FILE="$ROOT/android/app/build.gradle.kts"

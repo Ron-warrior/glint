@@ -28,6 +28,8 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
     val g = LocalGlint.current
     val ctx = LocalContext.current
     val s = vm.status
+    val npuBundled = remember { EngineService.hasQnnRuntime(ctx) }
+    var npuOn by remember { mutableStateOf(Prefs.npuEnabled(ctx)) }
     Column(Modifier.fillMaxSize().background(g.bg).systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = g.text) }
@@ -78,11 +80,59 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                 } else Small("Appears after your next reply.")
                 if (s.cpu.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Small("${s.threads} compute threads · ${s.cpu}") }
                 when {
-                    s.npuShare > 0 -> Small("Hexagon NPU takes %.0f%% of each check".format(s.npuShare * 100))
+                    !npuBundled -> Small(
+                        if (s.gpuShare > 0) "Adreno GPU takes %.0f%% of each check · Hexagon NPU not in this build".format(s.gpuShare * 100)
+                        else "Hexagon NPU not in this build: CPU/GPU only"
+                    )
+                    !npuOn -> Small(
+                        if (s.gpuShare > 0) "Adreno GPU takes %.0f%% of each check · Hexagon NPU is off".format(s.gpuShare * 100)
+                        else "Hexagon NPU is off: CPU/GPU only"
+                    )
+                    s.npuDisabledReason != null -> Small(
+                        if (s.gpuShare > 0) "Hexagon NPU disabled after an error · Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100)
+                        else "Hexagon NPU disabled after an error: it stays on the CPU/GPU for this run"
+                    )
+                    s.npuShare > 0 -> Small("Hexagon NPU selected for up to %.0f%% of multi-token matmul rows (the CPU takes the rest, one after the other)".format(s.npuShare * 100))
                     s.gpuShare > 0 -> Small("Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100))
                     else -> Small("NPU/GPU not in use (the speed test turns one on if it helps)")
                 }
                 if (s.availableGb > 0) Small("%.1f GB RAM free".format(s.availableGb))
+            }
+            Panel("Hexagon NPU", Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Big(
+                            when {
+                                !npuBundled -> "Not in this build"
+                                !npuOn -> "Off"
+                                s.npuDisabledReason != null -> "Disabled after an error"
+                                s.npuShare > 0 -> "Selected · up to %.0f%% of multi-token matmul rows".format(s.npuShare * 100)
+                                else -> "Not selected"
+                            }
+                        )
+                        Small(
+                            when {
+                                !npuBundled ->
+                                    "This APK has no QNN HTP libraries (libQnnHtp.so). The engine stays on CPU/GPU. Build with QNN_SDK_ROOT to bundle them."
+                                !npuOn ->
+                                    "Glint starts the engine with --npu off, so it stays on the Adreno GPU and the CPU."
+                                s.npuDisabledReason != null ->
+                                    "The engine stopped using the NPU for this run: ${s.npuDisabledReason}. It stays on the GPU or CPU until the engine restarts."
+                                s.npuShare > 0 ->
+                                    "The engine gives up to this share of each multi-token matmul to the NPU (rounded down to 64-row groups) and keeps the rest on the CPU; the two run one after the other. If the NPU fails, the engine falls back to CPU/GPU and stops trying the NPU for that run."
+                                else ->
+                                    "Bundled, not selected. Run the speed test: it measures the NPU against the GPU and CPU, turns it on only when the result check passes (max error below 3e-3) and the NPU is faster, and writes the share to glint-tune.json."
+                            }
+                        )
+                    }
+                    if (npuBundled) {
+                        Switch(checked = npuOn, onCheckedChange = { v ->
+                            npuOn = v
+                            Prefs.setNpuEnabled(ctx, v)
+                            EngineService.restart(ctx)
+                        })
+                    }
+                }
             }
             PhoneSetupPanel(vm)
             Panel("Screen", Modifier.fillMaxWidth()) {

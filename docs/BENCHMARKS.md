@@ -53,7 +53,12 @@ two engines in RAM give false numbers and can make Android swap memory.
    (4–8 threads), Adreno GPU shares and Hexagon NPU shares, applies the new threads,
    chosen accelerator and RAM plan live, and times a 48-token reply with thinking off.
 4. When the panel shows **Tuned for this phone**, tap **Copy report** and keep
-   the text with the results table.
+   the text with the results table. The report includes one NPU line; if the APK
+   has the QNN HTP runtime (see [NPU.md](NPU.md)), the tuner also runs the
+   CPU-vs-NPU check and only stores a positive `npu_share` when the max relative
+   error is below `3e-3` and the split passes its speed comparison against the
+   CPU and GPU choices. When the NPU is chosen, the report line shows the error
+   and synthetic timings; see [NPU.md](NPU.md) for what they mean.
 
 CLI alternative (same tuner as `glint tune`, writes `glint-tune.json` next to
 the model, which needs write access there):
@@ -61,6 +66,10 @@ the model, which needs write access there):
 ```sh
 adb shell /data/local/tmp/glint tune /sdcard/Android/data/ai.glint.app/files/glimmer-1.5-30b.glint
 ```
+
+The static musl binary above cannot load the QNN libraries, so this CLI `tune`
+measures CPU and GPU only. To measure the NPU from the CLI, use the bionic
+binary and the QNN environment from [NPU.md](NPU.md).
 
 ## 2. Bench (`glint bench --json`)
 
@@ -75,7 +84,9 @@ adb pull /data/local/tmp/bench.json
 
 `glint bench` without `--json` prints the generated text and a short text
 summary instead. Run each test more than once if you want to show variance,
-and add one row per run.
+and add one row per run. For an NPU run, use the bionic binary and the
+`--npu <share>` command in [NPU.md](NPU.md); `config.npu_share` in the JSON shows
+which share was active. The CPU-only baseline is `--npu off --gpu off`.
 
 The JSON object has these fields:
 
@@ -195,6 +206,10 @@ present, ambient temperature, memory state, errors).
 
 - No tokens/s, prefill speed, drafter acceptance, speedup or GPU-share gain on
   the Poco F6 (or any other phone) is recorded in this repository.
+- No NPU result is recorded in this repository: no NPU speed or share gain, no
+  `glint nputest` output, and no CPU-vs-NPU max relative error against the `3e-3`
+  threshold. The NPU path is in `main` after v0.3.6 and has not been run on a
+  phone here. [NPU.md](NPU.md) gives the commands.
 - No quality or accuracy score of the quantized model is recorded here.
 - The commands above were not run on a Poco F6 as part of writing this file;
   only the JSON code path, the CLI flags and the unit tests were checked on a

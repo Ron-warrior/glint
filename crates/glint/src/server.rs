@@ -2,7 +2,10 @@
 //! `/v1/chat/completions` with SSE streaming, plus `/v1/status` for the app.
 
 use crate::{chat_options, load_engine, Opts};
-use ai_wire::{finish_reason, parse_max_tokens, parse_messages as parse_wire_messages, parse_stops, StopFilter, Usage};
+use ai_wire::{
+    finish_reason, parse_max_tokens, parse_messages as parse_wire_messages, parse_stops,
+    StopFilter, Usage,
+};
 use glint_core::chat::{Event, Message};
 use glint_core::engine::{Engine, GenParams, Stats};
 use glint_core::sampler::SamplerCfg;
@@ -123,8 +126,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// True when the Authorization header is `Bearer <token>` (scheme case-insensitive).
 fn auth_ok(header: Option<&str>, token: &str) -> bool {
     let Some(h) = header else { return false };
-    let Some((scheme, value)) = h.trim().split_once(' ') else { return false };
-    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(value.trim().as_bytes(), token.as_bytes())
+    let Some((scheme, value)) = h.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && constant_time_eq(value.trim().as_bytes(), token.as_bytes())
 }
 
 fn respond(c: &mut TcpStream, code: u16, body: &Value) -> std::io::Result<()> {
@@ -162,7 +168,13 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     r.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let path = parts
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_string();
     let mut len = 0usize;
     let mut auth: Option<String> = None;
     loop {
@@ -196,10 +208,15 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
         ("GET", "/v1/status") | ("GET", "/status") => {
             let mut s = st.status.lock().unwrap().clone();
             let m = glint_core::diag::memory();
+            let (npu_share, npu_disabled_reason) = live_npu_status(
+                glint_core::npu::get().is_some(),
+                glint_core::npu::share(),
+                glint_core::npu::unavailable_reason(),
+            );
             s["live"] = json!({
                 "available_gb": m["available_gb"], "engine_swapped_gb": m["engine_swapped_gb"],
                 "flash_swap_gb": m["flash_swap_gb"], "gpu_share": glint_core::gpu::share(),
-                "npu_share": glint_core::npu::share(),
+                "npu_share": npu_share, "npu_disabled_reason": npu_disabled_reason,
             });
             respond(&mut c, 200, &s)
         }
@@ -251,11 +268,19 @@ struct ChatReq {
 fn parse_messages(req: &Value) -> Vec<Message> {
     parse_wire_messages(req)
         .into_iter()
-        .map(|m| Message { role: m.role, content: m.content, reasoning: m.reasoning })
+        .map(|m| Message {
+            role: m.role,
+            content: m.content,
+            reasoning: m.reasoning,
+        })
         .collect()
 }
 
-fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &SamplerCfg) -> Result<ChatReq, String> {
+fn parse_chat_request(
+    body: &[u8],
+    default_effort: &str,
+    default_sampler: &SamplerCfg,
+) -> Result<ChatReq, String> {
     let req: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     if !req.is_object() {
         return Err("request body must be a JSON object".into());
@@ -271,11 +296,17 @@ fn parse_chat_request(body: &[u8], default_effort: &str, default_sampler: &Sampl
     Ok(ChatReq {
         msgs: parse_messages(&req),
         stream: req["stream"].as_bool().unwrap_or(false),
-        effort: req["reasoning_effort"].as_str().unwrap_or(default_effort).to_string(),
+        effort: req["reasoning_effort"]
+            .as_str()
+            .unwrap_or(default_effort)
+            .to_string(),
         sampler,
         max_new,
         stops: parse_stops(&req["stop"]),
-        session: req["glint_session"].as_str().or(req["user"].as_str()).map(|s| s.to_string()),
+        session: req["glint_session"]
+            .as_str()
+            .or(req["user"].as_str())
+            .map(|s| s.to_string()),
     })
 }
 
@@ -301,15 +332,26 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
     if let Some(sess) = req.session.as_deref() {
         engine.switch_session(sess);
     }
-    let id = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let id = format!(
+        "chatcmpl-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
     if req.stream {
         write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")?;
     }
     let mut reasoning = String::new();
     let mut answer = StopFilter::new(&req.stops);
     let mut alive = true;
-    let send = |c: &mut TcpStream, v: Value| -> bool { write!(c, "data: {}\n\n", v).and_then(|_| c.flush()).is_ok() };
-    let params = GenParams { max_new: req.max_new, sampler: req.sampler.clone() };
+    let send = |c: &mut TcpStream, v: Value| -> bool {
+        write!(c, "data: {}\n\n", v).and_then(|_| c.flush()).is_ok()
+    };
+    let params = GenParams {
+        max_new: req.max_new,
+        sampler: req.sampler.clone(),
+    };
     let mut cs = c.try_clone()?;
     let mut cs2 = c.try_clone()?;
     let stats = engine.chat(
@@ -353,25 +395,35 @@ fn chat(mut c: TcpStream, st: &State, body: &[u8]) -> std::io::Result<()> {
     if !answer.hit() {
         let tail = answer.finish();
         if req.stream && alive && !tail.is_empty() {
-            send(&mut cs, json!({
-                "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
-                "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
-            }));
+            send(
+                &mut cs,
+                json!({
+                    "id": id, "object": "chat.completion.chunk", "model": "glimmer_1_5",
+                    "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
+                }),
+            );
         }
     }
     let reason = finish_reason(answer.hit(), stats.gen_tokens, req.max_new);
     let usage = usage_json(&stats);
     st.status.lock().unwrap()["last"] = usage["glint"].clone();
     if req.stream {
-        send(&mut c, json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}], "usage": usage}));
+        send(
+            &mut c,
+            json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}], "usage": usage}),
+        );
         write!(c, "data: [DONE]\n\n")?;
         Ok(())
     } else {
-        respond(&mut c, 200, &json!({
-            "id": id, "object": "chat.completion", "model": "glimmer_1_5",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.text(), "reasoning_content": reasoning}, "finish_reason": reason}],
-            "usage": usage
-        }))
+        respond(
+            &mut c,
+            200,
+            &json!({
+                "id": id, "object": "chat.completion", "model": "glimmer_1_5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": answer.text(), "reasoning_content": reasoning}, "finish_reason": reason}],
+                "usage": usage
+            }),
+        )
     }
 }
 
@@ -513,7 +565,10 @@ mod tests {
             "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\n\r\n",
         );
         assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
-        assert!(r.to_ascii_lowercase().contains("www-authenticate: bearer"), "{r}");
+        assert!(
+            r.to_ascii_lowercase().contains("www-authenticate: bearer"),
+            "{r}"
+        );
         let j = body_json(&r);
         assert_eq!(j["error"]["type"], "invalid_request_error");
         assert_eq!(j["error"]["code"], "invalid_api_key");
@@ -528,7 +583,10 @@ mod tests {
         assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
         assert_eq!(body_json(&r)["ok"], true);
         for path in ["/v1/models", "/v1/status", "/v1/health", "/status"] {
-            let r = request(&st, &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            let r = request(
+                &st,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
             assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{path}: {r}");
             let j = body_json(&r);
             assert_eq!(j["error"]["code"], "invalid_api_key", "{path}");
@@ -540,7 +598,10 @@ mod tests {
         );
         assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
         // Every method under /v1/* is checked, OPTIONS included.
-        let r = request(&st, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let r = request(
+            &st,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
         assert!(status_line(&r).starts_with("HTTP/1.1 401"), "{r}");
         let r = request(
             &st,
@@ -551,12 +612,26 @@ mod tests {
 
     #[test]
     fn token_flag_env_and_precedence() {
-        let o = crate::parse(&["model.glint".to_string(), "--token".to_string(), "abc".to_string()]);
+        let o = crate::parse(&[
+            "model.glint".to_string(),
+            "--token".to_string(),
+            "abc".to_string(),
+        ]);
         assert_eq!(o.token.as_deref(), Some("abc"));
-        let o = crate::parse(&["model.glint".to_string(), "--token".to_string(), "".to_string()]);
+        let o = crate::parse(&[
+            "model.glint".to_string(),
+            "--token".to_string(),
+            "".to_string(),
+        ]);
         assert_eq!(o.token, None);
-        assert_eq!(crate::pick_token(Some("flag".into()), Some("env".into())).as_deref(), Some("flag"));
-        assert_eq!(crate::pick_token(None, Some("env".into())).as_deref(), Some("env"));
+        assert_eq!(
+            crate::pick_token(Some("flag".into()), Some("env".into())).as_deref(),
+            Some("flag")
+        );
+        assert_eq!(
+            crate::pick_token(None, Some("env".into())).as_deref(),
+            Some("env")
+        );
         assert_eq!(crate::pick_token(Some("".into()), Some("env".into())), None);
         assert_eq!(crate::pick_token(None, Some("".into())), None);
         assert_eq!(crate::pick_token(None, None), None);
@@ -574,6 +649,54 @@ mod tests {
         assert!(auth_ok(Some("bEaReR   abc"), "abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn runtime_npu_disable_is_reported_honestly() {
+        assert_eq!(active_accel(0.3, false, 0.0), Some("NPU"));
+        assert_eq!(active_accel(0.3, true, 0.0), None);
+        assert_eq!(active_accel(0.3, true, 0.4), Some("GPU"));
+        assert_eq!(active_accel(0.0, false, 0.0), None);
+        assert_eq!(active_accel(0.0, false, 0.4), Some("GPU"));
+        let (s, r) = live_npu_status(true, 0.3, Some("HTP execute failed".into()));
+        assert_eq!(s, 0.0);
+        assert_eq!(r.as_deref(), Some("HTP execute failed"));
+        let (s, r) = live_npu_status(true, 0.3, None);
+        assert_eq!((s, r), (0.3, None));
+        let (s, r) = live_npu_status(false, 0.0, Some("no QNN library".into()));
+        assert_eq!((s, r), (0.0, None));
+    }
+
+    #[test]
+    fn tune_note_names_the_active_accelerator() {
+        let applied = json!({"budget_applied": true});
+        assert_eq!(
+            tune_note(&applied, Some("NPU")),
+            "Threads, NPU and the new RAM plan are active now."
+        );
+        assert_eq!(
+            tune_note(&applied, Some("GPU")),
+            "Threads, GPU and the new RAM plan are active now."
+        );
+        assert_eq!(
+            tune_note(&applied, None),
+            "Threads and the new RAM plan are active now (CPU only)."
+        );
+        let kept = json!({"budget_kept": true});
+        assert_eq!(
+            tune_note(&kept, Some("NPU")),
+            "Threads and NPU are active now. The new RAM plan caused swap, so the old plan was kept."
+        );
+        let changed = json!({"budget_changed": true});
+        assert_eq!(
+            tune_note(&changed, Some("GPU")),
+            "Threads and GPU are active now. Restart the engine to apply the new RAM budget."
+        );
+        let plain = json!({});
+        assert_eq!(
+            tune_note(&plain, None),
+            "Threads and the RAM plan are active now (CPU only)."
+        );
     }
 }
 
@@ -622,13 +745,18 @@ fn apply_budget(
 ) -> Result<BudgetResult, String> {
     let old_weights = engine.model.store.plan.budget;
     let old_total = old_weights + drafter_b;
-    let want = target_total.saturating_sub(drafter_b).max(min_weights(engine, ring));
+    let want = target_total
+        .saturating_sub(drafter_b)
+        .max(min_weights(engine, ring));
     if want == old_weights {
         save_budget(path, old_total as f64 / 1e9);
         return Ok(BudgetResult::Unchanged);
     }
     let sw0 = glint_core::diag::swapped_gb();
-    engine.model.store.rebuild(path, want, ring, |m| eprintln!("[plan] {m}"))?;
+    engine
+        .model
+        .store
+        .rebuild(path, want, ring, |m| eprintln!("[plan] {m}"))?;
     std::thread::sleep(std::time::Duration::from_millis(600));
     let sw1 = glint_core::diag::swapped_gb();
     if sw1 > sw0 + 0.15 {
@@ -639,11 +767,18 @@ fn apply_budget(
             .rebuild(path, old_weights, ring, |m| eprintln!("[plan] {m}"))
             .map_err(|e| format!("{e} (while restoring the old plan)"))?;
         save_budget(path, old_total as f64 / 1e9);
-        log(&format!("the new RAM plan did not fit ({:.2} GB swapped out): kept {:.1} GB", sw1, old_total as f64 / 1e9));
+        log(&format!(
+            "the new RAM plan did not fit ({:.2} GB swapped out): kept {:.1} GB",
+            sw1,
+            old_total as f64 / 1e9
+        ));
         return Ok(BudgetResult::Kept);
     }
     save_budget(path, (want + drafter_b) as f64 / 1e9);
-    log(&format!("RAM plan now: {}", engine.model.store.plan.describe()));
+    log(&format!(
+        "RAM plan now: {}",
+        engine.model.store.plan.describe()
+    ));
     Ok(BudgetResult::Applied)
 }
 
@@ -652,13 +787,21 @@ fn apply_budget(
 fn spawn_watchdog(st: Arc<State>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(15));
-        let Ok(mut guard) = st.engine.try_lock() else { continue };
-        let Some(engine) = guard.as_mut() else { continue };
+        let Ok(mut guard) = st.engine.try_lock() else {
+            continue;
+        };
+        let Some(engine) = guard.as_mut() else {
+            continue;
+        };
         let sw = glint_core::diag::swapped_gb();
         if sw <= 0.25 {
             continue;
         }
-        let drafter_b = engine.drafter.as_ref().map(|d| d.resident_bytes() as u64).unwrap_or(0);
+        let drafter_b = engine
+            .drafter
+            .as_ref()
+            .map(|d| d.resident_bytes() as u64)
+            .unwrap_or(0);
         let old = engine.model.store.plan.budget;
         let floor = min_weights(engine, st.opts.ring);
         if old <= floor {
@@ -667,20 +810,85 @@ fn spawn_watchdog(st: Arc<State>) {
         let cut = ((sw + 0.5) * 1e9) as u64;
         let want = old.saturating_sub(cut).max(floor);
         let path = st.opts.model.clone();
-        match engine.model.store.rebuild(&path, want, st.opts.ring, |m| eprintln!("[plan] {m}")) {
+        match engine
+            .model
+            .store
+            .rebuild(&path, want, st.opts.ring, |m| eprintln!("[plan] {m}"))
+        {
             Ok(()) => {
                 let total = (want + drafter_b) as f64 / 1e9;
                 save_budget(&path, total);
                 let mut s = st.status.lock().unwrap();
                 s["plan"] = plan_json(engine);
-                s["message"] = json!(format!("lowered the RAM plan to {:.1} GB: Android had swapped {:.1} GB to flash", total, sw));
+                s["message"] = json!(format!(
+                    "lowered the RAM plan to {:.1} GB: Android had swapped {:.1} GB to flash",
+                    total, sw
+                ));
             }
             Err(e) => eprintln!("[plan] watchdog rebuild failed: {e}"),
         }
     });
 }
 
-/// The app's "Speed test": tune flash/cores/GPU, apply the new RAM plan live,
+/// The accelerator really active after tuning: the NPU only when it has a share
+/// and no run-time failure disabled it; else the GPU when it has a share; else
+/// CPU only.
+fn active_accel(npu_share: f32, npu_disabled: bool, gpu_share: f32) -> Option<&'static str> {
+    if npu_share > 0.0 && !npu_disabled {
+        Some("NPU")
+    } else if gpu_share > 0.0 {
+        Some("GPU")
+    } else {
+        None
+    }
+}
+
+/// NPU share and disable reason to report over HTTP. A run-time failure (QNN
+/// loaded, then disabled by an error) reports share 0 with the reason, so
+/// clients do not show a disabled NPU as active. When QNN never loaded there is
+/// no run-time failure to report and the share is already 0.
+fn live_npu_status(
+    loaded: bool,
+    enabled_share: f32,
+    reason: Option<String>,
+) -> (f32, Option<String>) {
+    if loaded && reason.is_some() {
+        (0.0, reason)
+    } else {
+        (enabled_share, None)
+    }
+}
+
+/// Note shown under the Speed test report. `accel` names the accelerator that is
+/// switched on after tuning, if any.
+fn tune_note(rep: &Value, accel: Option<&str>) -> String {
+    let (with_plan, plain, ram_plan) = match accel {
+        Some(a) => (
+            format!("Threads, {a} and the new RAM plan"),
+            format!("Threads and {a}"),
+            format!("Threads, {a} and the RAM plan"),
+        ),
+        None => (
+            "Threads and the new RAM plan".to_string(),
+            "Threads".to_string(),
+            "Threads and the RAM plan".to_string(),
+        ),
+    };
+    let cpu = if accel.is_none() { " (CPU only)" } else { "" };
+    if rep["budget_applied"].as_bool() == Some(true) {
+        format!("{with_plan} are active now{cpu}.")
+    } else if rep["budget_kept"].as_bool() == Some(true) {
+        format!(
+            "{plain} are active now{cpu}. The new RAM plan caused swap, so the old plan was kept."
+        )
+    } else if rep["budget_changed"].as_bool() == Some(true) {
+        format!("{plain} are active now{cpu}. Restart the engine to apply the new RAM budget.")
+    } else {
+        format!("{ram_plan} are active now{cpu}.")
+    }
+}
+
+/// The app's "Speed test": tune flash/cores/GPU/NPU, apply the new RAM plan live,
 /// then time a short reply.
 fn run_tune(st: Arc<State>) {
     let log = |m: &str| {
@@ -695,7 +903,13 @@ fn run_tune(st: Arc<State>) {
     let prev = glint_core::diag::Tune::load(&st.opts.model).unwrap_or_default();
     // Measure from the budget the running engine actually holds.
     let (cur_weights, drafter_b) = match guard.as_ref() {
-        Some(e) => (e.model.store.plan.budget, e.drafter.as_ref().map(|d| d.resident_bytes() as u64).unwrap_or(0)),
+        Some(e) => (
+            e.model.store.plan.budget,
+            e.drafter
+                .as_ref()
+                .map(|d| d.resident_bytes() as u64)
+                .unwrap_or(0),
+        ),
         None => (0, 0),
     };
     let budget_gb = (cur_weights + drafter_b) as f64 / 1e9;
@@ -706,7 +920,7 @@ fn run_tune(st: Arc<State>) {
             return;
         }
     };
-    // apply what can change live (threads, GPU) so the timed reply uses the new settings
+    // apply what can change live (threads, NPU/GPU) so the timed reply uses the new settings
     let fresh = glint_core::diag::Tune::load(&st.opts.model).unwrap_or_default();
     if let Some(engine) = guard.as_mut() {
         if engine.model.pool.threads() != fresh.threads {
@@ -716,12 +930,29 @@ fn run_tune(st: Arc<State>) {
         // One accelerator at a time: NPU wins when tuning gave it a share.
         if fresh.npu_share > 0.0 && glint_core::npu::enable(fresh.npu_share) {
             glint_core::gpu::enable(0.0);
-            log(&format!("Hexagon NPU takes {:.0}% of each verify matmul", fresh.npu_share * 100.0));
+            log(&format!(
+                "Hexagon NPU takes {:.0}% of each multi-token matmul",
+                glint_core::npu::share() * 100.0
+            ));
             match glint_core::npu::prewarm(&engine.model.cfg) {
                 Ok(()) => log("NPU graphs ready"),
-                Err(e) => log(&format!("NPU graph preparation failed for some shapes: {e}")),
+                Err(e) => log(&format!(
+                    "NPU graph preparation failed for some shapes: {e}"
+                )),
             }
         } else {
+            if crate::share_rounds_to_zero(fresh.npu_share) {
+                log(&format!(
+                    "NPU off: share {} rounds to 0 (below 0.0005)",
+                    fresh.npu_share
+                ));
+            } else if fresh.npu_share > 0.0 {
+                let why =
+                    glint_core::npu::unavailable_reason().unwrap_or_else(glint_core::npu::describe);
+                log(&format!(
+                    "NPU requested but unavailable ({why}); using the GPU or CPU"
+                ));
+            }
             glint_core::npu::enable(0.0);
             glint_core::gpu::enable(fresh.gpu_share);
         }
@@ -756,13 +987,27 @@ fn run_tune(st: Arc<State>) {
             }
         }
         log("timing a short reply");
-        let msgs = vec![Message { role: "user".into(), content: "List the planets of the solar system, one per line.".into(), ..Default::default() }];
+        let msgs = vec![Message {
+            role: "user".into(),
+            content: "List the planets of the solar system, one per line.".into(),
+            ..Default::default()
+        }];
         let mut sampler = st.opts.sampler.clone();
         sampler.temperature = 0.0;
-        let params = GenParams { max_new: 48, sampler };
+        let params = GenParams {
+            max_new: 48,
+            sampler,
+        };
         let cancel = AtomicBool::new(false);
         engine.switch_session("__speedtest");
-        let s = engine.chat(&msgs, &chat_options("off"), &params, &cancel, &mut |_, _| {}, &mut |_, _| true);
+        let s = engine.chat(
+            &msgs,
+            &chat_options("off"),
+            &params,
+            &cancel,
+            &mut |_, _| {},
+            &mut |_, _| true,
+        );
         engine.forget_session("__speedtest");
         let passes = s.passes.max(1) as f64;
         rep["generate"] = json!({
@@ -788,7 +1033,9 @@ fn run_tune(st: Arc<State>) {
                 if spare > 0.5 {
                     let up = now_total + (spare * 1e9) as u64;
                     if up > now_total + (0.25e9) as u64 {
-                        if let Ok(BudgetResult::Applied) = apply_budget(engine, &path, st.opts.ring, up, drafter_b, &log) {
+                        if let Ok(BudgetResult::Applied) =
+                            apply_budget(engine, &path, st.opts.ring, up, drafter_b, &log)
+                        {
                             let total = (engine.model.store.plan.budget + drafter_b) as f64 / 1e9;
                             rep["budget_gb"] = json!(total);
                         }
@@ -808,16 +1055,12 @@ fn run_tune(st: Arc<State>) {
     }
     drop(guard);
     let text = glint_core::diag::text_report(&rep);
-    let accel = if glint_core::npu::share() > 0.0 { "NPU" } else { "GPU" };
-    let note = if rep["budget_applied"].as_bool() == Some(true) {
-        format!("Threads, {accel} and the new RAM plan are active now.")
-    } else if rep["budget_kept"].as_bool() == Some(true) {
-        format!("Threads and {accel} are active now. The new RAM plan caused swap, so the old plan was kept.")
-    } else if rep["budget_changed"].as_bool() == Some(true) {
-        format!("Threads and {accel} are active now. Restart the engine to apply the new RAM budget.")
-    } else {
-        format!("Threads, {accel} and the RAM plan are active now.")
-    };
+    let accel = active_accel(
+        glint_core::npu::share(),
+        glint_core::npu::unavailable_reason().is_some(),
+        glint_core::gpu::share(),
+    );
+    let note = tune_note(&rep, accel);
     let mut stt = st.status.lock().unwrap();
     if let Some(p) = plan {
         stt["plan"] = p;

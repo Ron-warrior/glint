@@ -21,7 +21,7 @@ USAGE:
   glint tune    <model.glint>             (measure flash/cores/GPU/NPU, writes glint-tune.json)
   glint diag                             (JSON: CPU, memory, NPU report)
   glint gputest [T] [share]              (CPU vs GPU layer check)
-  glint nputest [T] [share]              (CPU vs Hexagon NPU layer check)
+  glint nputest [T] [share] [--json]     (CPU vs Hexagon NPU layer check; T 2..16, share 0.0005..1)
   glint kbench  [threads]                (synthetic layer matmul timings)
   glint tokenize <tokenizer.json>        (JSON strings on stdin -> token ids)
   GLINT_TEXT=\"...\" glint logits <model.glint>  (top-5 next-token logits)
@@ -38,12 +38,14 @@ OPTIONS:
   --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
   --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
   --gpu <share|off>     share of each multi-token matmul on the GPU (default: from glint-tune.json)
-  --npu <share|off>     share of each multi-token matmul on the Hexagon NPU (default: from
-                        glint-tune.json; needs the QNN HTP libraries, see scripts/stage-qnn.sh)
+  --npu <share|off>     share of each multi-token matmul on the Hexagon NPU: off, 0, or
+                        [0.0005, 1] (default: from glint-tune.json; rounds to 0.1% steps;
+                        positive values below 0.0005 are rejected; needs the QNN HTP libraries,
+                        see docs/NPU.md; falls back to the GPU or CPU when unavailable)
   --token <value>       require \"Authorization: Bearer <value>\" on /v1/* (default: GLINT_TOKEN env;
                         unset or empty = off)
   --temp/--top-k/--top-p/--seed  sampling (defaults 1.0 / 64 / 0.95)
-  --json                (bench) print one JSON object instead of text
+  --json                (bench, nputest) print one JSON object instead of text
 ";
 
 fn usage_exit() -> ! {
@@ -86,10 +88,43 @@ pub fn pick_token(flag: Option<String>, env: Option<String>) -> Option<String> {
     }
 }
 
+/// True when a positive share is below 0.0005: `npu::enable` stores shares in
+/// steps of 1/1000 rounded to the nearest step, so such a share rounds to 0 and
+/// turns the NPU off.
+pub fn share_rounds_to_zero(share: f32) -> bool {
+    share > 0.0 && (share * 1000.0).round() < 1.0
+}
+
+/// Parse a `--npu` value: `off`, 0, or a finite share in [0, 1]. A positive
+/// share below 0.0005 is rejected: it rounds to 0 (NPU off) in `npu::enable`,
+/// so accepting it would log "NPU requested" when the NPU is simply off.
+pub fn parse_npu_value(v: &str) -> Result<f32, String> {
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("off") {
+        return Ok(0.0);
+    }
+    match s.parse::<f32>() {
+        Ok(x) if x.is_finite() && (0.0..=1.0).contains(&x) => {
+            if share_rounds_to_zero(x) {
+                Err(format!(
+                    "share {x} is below 0.0005 and rounds to 0 (NPU off); use a share of at least 0.0005 (0.1% steps), or 'off'"
+                ))
+            } else {
+                Ok(x)
+            }
+        }
+        Ok(x) => Err(format!("share must be between 0 and 1, got {x}")),
+        Err(_) => Err(format!("expected a share in (0, 1] or 'off', got '{v}'")),
+    }
+}
+
 fn parse(args: &[String]) -> Opts {
     let model = PathBuf::from(args.first().expect("model path"));
     let mut o = Opts {
-        tokenizer: model.parent().unwrap_or(Path::new(".")).join("tokenizer.json"),
+        tokenizer: model
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("tokenizer.json"),
         model,
         budget: auto_budget(3 << 29),
         budget_fixed: false,
@@ -152,7 +187,13 @@ fn parse(args: &[String]) -> Opts {
             "--drafter" => o.drafter = if v == "none" { None } else { Some(v.into()) },
             "--sessions" => o.sessions = Some(v.into()),
             "--gpu" => o.gpu = if v == "off" { 0.0 } else { v.parse().unwrap() },
-            "--npu" => o.npu = if v == "off" { 0.0 } else { v.parse().unwrap() },
+            "--npu" => match parse_npu_value(&v) {
+                Ok(x) => o.npu = x,
+                Err(e) => {
+                    eprintln!("bad --npu value: {e}\n{USAGE}");
+                    std::process::exit(2);
+                }
+            },
             "--token" => o.token = pick_token(Some(v), None),
             x => {
                 eprintln!("unknown option {x}\n{USAGE}");
@@ -167,20 +208,42 @@ fn parse(args: &[String]) -> Opts {
 pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String> {
     let tok = Tokenizer::from_file(&o.tokenizer)?;
     log("tokenizer ready");
-    log(&format!("cpu: {}, {} compute threads", glint_core::cpu::describe(), o.threads));
+    log(&format!(
+        "cpu: {}, {} compute threads",
+        glint_core::cpu::describe(),
+        o.threads
+    ));
     // One accelerator at a time: the NPU takes the tail rows if it is on, else the GPU.
+    // If the NPU was asked for but cannot start, the GPU (then the CPU) is used.
     let npu_on = o.npu > 0.0 && glint_core::npu::enable(o.npu);
     if npu_on {
         glint_core::gpu::enable(0.0);
-        log(&format!("NPU on: {} takes {:.0}% of each verify matmul", glint_core::npu::describe(), o.npu * 100.0));
+        log(&format!(
+            "NPU on: {} takes {:.0}% of each multi-token matmul",
+            glint_core::npu::describe(),
+            glint_core::npu::share() * 100.0
+        ));
     } else {
-        if o.npu > 0.0 {
-            log(&format!("NPU requested but unavailable ({})", glint_core::npu::describe()));
+        if share_rounds_to_zero(o.npu) {
+            log(&format!(
+                "NPU off: share {} rounds to 0 (below 0.0005)",
+                o.npu
+            ));
+        } else if o.npu > 0.0 {
+            let why =
+                glint_core::npu::unavailable_reason().unwrap_or_else(glint_core::npu::describe);
+            log(&format!(
+                "NPU requested but unavailable ({why}); using the GPU or CPU"
+            ));
         } else if glint_core::npu::share() > 0.0 {
             glint_core::npu::enable(0.0);
         }
         if o.gpu > 0.0 && glint_core::gpu::enable(o.gpu) {
-            log(&format!("GPU on: {} takes {:.0}% of each verify matmul", glint_core::gpu::describe(), o.gpu * 100.0));
+            log(&format!(
+                "GPU on: {} takes {:.0}% of each multi-token matmul",
+                glint_core::gpu::describe(),
+                glint_core::gpu::share() * 100.0
+            ));
         } else {
             log(&format!("GPU off ({})", glint_core::gpu::describe()));
         }
@@ -195,7 +258,11 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
                 Ok(dr) => {
                     let b = dr.resident_bytes() as u64;
                     drafter_b = b;
-                    log(&format!("drafter ready: {:.2} GB in {:.1}s", b as f64 / 1e9, t.elapsed().as_secs_f64()));
+                    log(&format!(
+                        "drafter ready: {:.2} GB in {:.1}s",
+                        b as f64 / 1e9,
+                        t.elapsed().as_secs_f64()
+                    ));
                     budget = budget.saturating_sub(b);
                     Some(dr)
                 }
@@ -214,22 +281,31 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
         // A tuned or auto budget is only a wish: never load more than the phone
         // can hold right now, or Android swaps the weights to flash. Keep at
         // least the LM head and the stream buffers so a pass still overlaps.
-        let room = auto_budget((glint_core::diag::RESERVE_GB * 1e9) as u64).saturating_sub(drafter_b);
+        let room =
+            auto_budget((glint_core::diag::RESERVE_GB * 1e9) as u64).saturating_sub(drafter_b);
         budget = budget.min(room).max(floor);
-        log(&format!("RAM budget for this start: {:.1} GB (weights + drafter)", (budget + drafter_b) as f64 / 1e9));
+        log(&format!(
+            "RAM budget for this start: {:.1} GB (weights + drafter)",
+            (budget + drafter_b) as f64 / 1e9
+        ));
     }
     if npu_on {
-        let reserve = glint_core::npu::reserve_bytes(&h.config, o.npu);
+        let reserve = glint_core::npu::reserve_bytes(&h.config, glint_core::npu::share());
         if reserve > 0 {
             let before = budget;
             budget = budget.saturating_sub(reserve).max(floor);
             if before > budget {
-                log(&format!("NPU weight buffers reserve {:.2} GB of RAM", (before - budget) as f64 / 1e9));
+                log(&format!(
+                    "NPU weight buffers reserve {:.2} GB of RAM",
+                    (before - budget) as f64 / 1e9
+                ));
             }
         }
         match glint_core::npu::prewarm(&h.config) {
             Ok(()) => log("NPU graphs ready"),
-            Err(e) => log(&format!("NPU graph preparation failed for some shapes: {e}")),
+            Err(e) => log(&format!(
+                "NPU graph preparation failed for some shapes: {e}"
+            )),
         }
     }
     let store = Store::open(&o.model, budget, o.ring, |m| log(m))?;
@@ -245,7 +321,10 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
 
 fn today() -> String {
     // civil date from unix time (UTC)
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let z = secs / 86400 + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -268,6 +347,74 @@ pub fn chat_options(effort: &str) -> ChatOptions {
     }
 }
 
+pub struct NpuTestArgs {
+    pub t: usize,
+    pub share: f32,
+    pub json: bool,
+}
+
+/// Parse `glint nputest [T] [share] [--json]`. T must be 2..16 (the NPU path only
+/// takes 2..16 tokens; single-token decode stays on the CPU) and share in
+/// [0.0005, 1] (`off`/0 is not accepted here: nputest must exercise the NPU).
+fn parse_nputest_args(rest: &[String]) -> Result<NpuTestArgs, String> {
+    let mut t = 16usize;
+    let mut share = 0.3f32;
+    let mut json = false;
+    let mut pos = Vec::new();
+    for a in rest {
+        if a == "--json" {
+            json = true;
+        } else if a.starts_with("--") {
+            return Err(format!("unknown option {a}"));
+        } else {
+            pos.push(a.as_str());
+        }
+    }
+    if pos.len() > 2 {
+        return Err("expected at most: nputest [T] [share] [--json]".into());
+    }
+    if let Some(s) = pos.first() {
+        t = s
+            .parse::<usize>()
+            .map_err(|_| format!("bad token count '{s}' (expected 2..16)"))?;
+    }
+    if let Some(s) = pos.get(1) {
+        share = s
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= 0.0005 && *x <= 1.0 && !share_rounds_to_zero(*x))
+            .ok_or_else(|| {
+                format!(
+                    "bad share '{s}' (expected a share in [0.0005, 1], e.g. 0.3; shares round to 0.1% steps and values below 0.0005 would round to 0 = off)"
+                )
+            })?;
+    }
+    if !(2..=16).contains(&t) {
+        return Err(format!("token count T must be between 2 and 16, got {t} (single-token decode stays on the CPU)"));
+    }
+    Ok(NpuTestArgs { t, share, json })
+}
+
+/// Why an `nputest` run that returned numbers must still count as a failure: no
+/// NPU matmul launched (nothing was proved), or the NPU path was disabled by a
+/// QNN error during the run (so the numbers are not a working NPU result).
+fn nputest_failure(
+    launches_before: u64,
+    launches_after: u64,
+    disabled: Option<&str>,
+) -> Option<String> {
+    if let Some(reason) = disabled {
+        return Some(format!("NPU disabled during nputest: {reason}"));
+    }
+    if launches_after <= launches_before {
+        return Some(
+            "no NPU matmul ran (nputest needs a working QNN HTP path; set GLINT_NPU_DEBUG=1 for the QNN error)"
+                .into(),
+        );
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
@@ -278,14 +425,19 @@ fn main() {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
             }
-            glint_core::format::convert(Path::new(&rest[0]), Path::new(&rest[1]), |m| eprintln!("{m}"))
-                .unwrap_or_else(|e| {
-                    eprintln!("error: {e}");
-                    std::process::exit(1)
-                });
+            glint_core::format::convert(Path::new(&rest[0]), Path::new(&rest[1]), |m| {
+                eprintln!("{m}")
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            });
             let tk = Path::new(&rest[0]).join("tokenizer.json");
             if tk.exists() {
-                let dst = Path::new(&rest[1]).parent().unwrap_or(Path::new(".")).join("tokenizer.json");
+                let dst = Path::new(&rest[1])
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("tokenizer.json");
                 if dst != tk {
                     std::fs::copy(&tk, &dst).ok();
                 }
@@ -296,12 +448,16 @@ fn main() {
             if rest.len() < 2 {
                 usage_exit();
             }
-            let lay = glint_core::format::fetch_plan(Path::new(&rest[0]), Path::new(&rest[1])).unwrap_or_else(|e| {
-                eprintln!("error: {e}");
-                std::process::exit(1)
-            });
+            let lay = glint_core::format::fetch_plan(Path::new(&rest[0]), Path::new(&rest[1]))
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1)
+                });
             for c in &lay.copies {
-                println!("{}", serde_json::json!({"file": c.file, "start": c.src_start, "end": c.src_end, "dst": c.dst}));
+                println!(
+                    "{}",
+                    serde_json::json!({"file": c.file, "start": c.src_start, "end": c.src_end, "dst": c.dst})
+                );
             }
         }
         "plan" => {
@@ -330,9 +486,31 @@ fn main() {
             use glint_core::q4::{matmul, QAct, Q4};
             let threads: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(2);
             let pool = glint_core::pool::Pool::new(threads);
-            let shapes = [(4096usize, 6656usize), (256, 6656), (256, 6656), (4096, 6656), (6656, 4096), (19968, 6656), (19968, 6656), (6656, 19968)];
-            let bufs: Vec<(Vec<u8>, Vec<u16>)> = shapes.iter().map(|&(n, k)| (vec![0x5au8; n * k / 2], vec![0x2000u16; n * k / 256])).collect();
-            let ws: Vec<Q4> = shapes.iter().zip(&bufs).map(|(&(n, k), b)| Q4 { n, k, packed: b.0.as_ptr(), scale: b.1.as_ptr(), offset: b.1.as_ptr() }).collect();
+            let shapes = [
+                (4096usize, 6656usize),
+                (256, 6656),
+                (256, 6656),
+                (4096, 6656),
+                (6656, 4096),
+                (19968, 6656),
+                (19968, 6656),
+                (6656, 19968),
+            ];
+            let bufs: Vec<(Vec<u8>, Vec<u16>)> = shapes
+                .iter()
+                .map(|&(n, k)| (vec![0x5au8; n * k / 2], vec![0x2000u16; n * k / 256]))
+                .collect();
+            let ws: Vec<Q4> = shapes
+                .iter()
+                .zip(&bufs)
+                .map(|(&(n, k), b)| Q4 {
+                    n,
+                    k,
+                    packed: b.0.as_ptr(),
+                    scale: b.1.as_ptr(),
+                    offset: b.1.as_ptr(),
+                })
+                .collect();
             let bytes: usize = ws.iter().map(|w| w.bytes()).sum();
             for t in [1usize, 4, 9, 16, 64] {
                 let mut best = f64::MAX;
@@ -363,7 +541,10 @@ fn main() {
                 Err(e) => eprintln!("tune failed: {e}"),
             }
         }
-        "diag" => println!("{}", serde_json::to_string_pretty(&glint_core::diag::system()).unwrap()),
+        "diag" => println!(
+            "{}",
+            serde_json::to_string_pretty(&glint_core::diag::system()).unwrap()
+        ),
         "gputest" => {
             let t: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(16);
             let share: f32 = rest.get(1).and_then(|x| x.parse().ok()).unwrap_or(0.3);
@@ -373,11 +554,61 @@ fn main() {
             }
         }
         "nputest" => {
-            let t: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(16);
-            let share: f32 = rest.get(1).and_then(|x| x.parse().ok()).unwrap_or(0.3);
-            match glint_core::diag::npu_selftest(glint_core::cpu::default_threads(), share, t) {
-                Ok((e, c, g)) => println!("{}\nmax rel error {e:.3e} | layer cpu {:.1} ms, cpu+npu({share}) {:.1} ms | npu launches {}", glint_core::npu::describe(), c * 1e3, g * 1e3, glint_core::npu::LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)),
-                Err(e) => println!("NPU {e}"),
+            let a = match parse_nputest_args(rest) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("nputest: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let threads = glint_core::cpu::default_threads();
+            let (t, share) = (a.t, a.share);
+            let launches_before =
+                glint_core::npu::LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+            match glint_core::diag::npu_selftest(threads, share, t) {
+                Ok((e, c, g)) => {
+                    let launches =
+                        glint_core::npu::LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+                    let disabled = glint_core::npu::unavailable_reason();
+                    if let Some(msg) =
+                        nputest_failure(launches_before, launches, disabled.as_deref())
+                    {
+                        if a.json {
+                            println!("{}", serde_json::json!({"error": msg, "pass": false}));
+                        }
+                        eprintln!("nputest: {msg}");
+                        std::process::exit(1);
+                    }
+                    let limit = glint_core::diag::NPU_MAX_ERROR;
+                    let pass = e < limit;
+                    let device = glint_core::npu::describe();
+                    if a.json {
+                        let v = serde_json::json!({
+                            "device": device, "threads": threads, "tokens": t, "share": share,
+                            "max_rel_error": e, "limit": limit, "pass": pass,
+                            "cpu_layer_ms": c * 1e3, "split_layer_ms": g * 1e3, "npu_launches": launches,
+                        });
+                        println!("{}", serde_json::to_string(&v).unwrap());
+                    } else {
+                        println!("{device}");
+                        println!(
+                            "max rel error {e:.3e} (limit {limit:.1e}, {}) | layer cpu {:.1} ms, cpu+npu({share}) {:.1} ms | npu launches {launches}",
+                            if pass { "pass" } else { "fail" },
+                            c * 1e3,
+                            g * 1e3
+                        );
+                    }
+                    if !pass {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    if a.json {
+                        println!("{}", serde_json::json!({"error": e, "pass": false}));
+                    }
+                    eprintln!("nputest: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         "tokenize" => {
@@ -397,7 +628,8 @@ fn main() {
             if rest.is_empty() {
                 usage_exit();
             }
-            let text = std::env::var("GLINT_TEXT").unwrap_or_else(|_| "The capital of France is".into());
+            let text =
+                std::env::var("GLINT_TEXT").unwrap_or_else(|_| "The capital of France is".into());
             let o = parse(rest);
             let mut e = load_engine(&o, &mut |m| eprintln!("[glint] {m}")).unwrap();
             let mut ids = vec![e.model.cfg.bos];
@@ -409,7 +641,10 @@ fn main() {
                 let row = &f.logits[p * v..(p + 1) * v];
                 let mut idx: Vec<usize> = (0..v).collect();
                 idx.sort_by(|a, b| row[*b].partial_cmp(&row[*a]).unwrap());
-                let top: Vec<String> = idx[..5].iter().map(|&i| format!("{}:{:?}={:.3}", i, e.tok.decode(&[i as u32]), row[i])).collect();
+                let top: Vec<String> = idx[..5]
+                    .iter()
+                    .map(|&i| format!("{}:{:?}={:.3}", i, e.tok.decode(&[i as u32]), row[i]))
+                    .collect();
                 println!("pos {p}: {}", top.join("  "));
             }
         }
@@ -447,10 +682,17 @@ fn cmd_chat(o: Opts) {
             history.clear();
             continue;
         }
-        history.push(Message { role: "user".into(), content: line, ..Default::default() });
+        history.push(Message {
+            role: "user".into(),
+            content: line,
+            ..Default::default()
+        });
         let mut reply = String::new();
         let mut thought = String::new();
-        let params = GenParams { max_new: 4096, sampler: o.sampler.clone() };
+        let params = GenParams {
+            max_new: 4096,
+            sampler: o.sampler.clone(),
+        };
         let st = e.chat(
             &history,
             &chat_options(&o.effort),
@@ -475,7 +717,11 @@ fn cmd_chat(o: Opts) {
                 true
             },
         );
-        history.push(Message { role: "assistant".into(), content: reply, reasoning: thought });
+        history.push(Message {
+            role: "assistant".into(),
+            content: reply,
+            reasoning: thought,
+        });
         eprintln!(
             "\n\x1b[2m[{} tok, {:.2} tok/s, prefill {} tok in {:.1}s, reused {}, {} passes, draft acc {}/{}]\x1b[0m",
             st.gen_tokens, st.tok_per_sec(), st.prompt_tokens - st.reused_tokens, st.prefill_secs,
@@ -489,16 +735,29 @@ const BENCH_MAX_NEW: usize = 64;
 
 /// JSON must not contain NaN or infinity.
 fn finite(x: f64) -> f64 {
-    if x.is_finite() { x } else { 0.0 }
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
 }
 
 /// One machine-readable object with everything `glint bench` measures.
-fn bench_json(e: &Engine, st: &glint_core::engine::Stats, o: &Opts, prompt: &str) -> serde_json::Value {
+fn bench_json(
+    e: &Engine,
+    st: &glint_core::engine::Stats,
+    o: &Opts,
+    prompt: &str,
+) -> serde_json::Value {
     use serde_json::json;
     let (io_s, io_b) = e.model.store.io_stats();
     let io_s = finite(io_s);
     let p = &e.model.store.plan;
-    let drafter_gb = e.drafter.as_ref().map(|d| d.resident_bytes() as f64 / 1e9).unwrap_or(0.0);
+    let drafter_gb = e
+        .drafter
+        .as_ref()
+        .map(|d| d.resident_bytes() as f64 / 1e9)
+        .unwrap_or(0.0);
     let layers_in_ram = p.pinned_count();
     json!({
         "schema": 1,
@@ -571,18 +830,32 @@ fn bench_json(e: &Engine, st: &glint_core::engine::Stats, o: &Opts, prompt: &str
 fn cmd_bench(o: Opts) {
     let mut e = load_engine(&o, &mut |m| eprintln!("[glint] {m}")).unwrap();
     let cancel = AtomicBool::new(false);
-    let msgs = vec![Message { role: "user".into(), content: BENCH_PROMPT.into(), ..Default::default() }];
-    let params = GenParams { max_new: BENCH_MAX_NEW, sampler: o.sampler.clone() };
+    let msgs = vec![Message {
+        role: "user".into(),
+        content: BENCH_PROMPT.into(),
+        ..Default::default()
+    }];
+    let params = GenParams {
+        max_new: BENCH_MAX_NEW,
+        sampler: o.sampler.clone(),
+    };
     let quiet = o.json;
-    let st = e.chat(&msgs, &chat_options("low"), &params, &cancel, &mut |_, _| {}, &mut |ev, _| {
-        if !quiet {
-            if let Event::Text { text, .. } = ev {
-                print!("{text}");
-                std::io::stdout().flush().ok();
+    let st = e.chat(
+        &msgs,
+        &chat_options("low"),
+        &params,
+        &cancel,
+        &mut |_, _| {},
+        &mut |ev, _| {
+            if !quiet {
+                if let Event::Text { text, .. } = ev {
+                    print!("{text}");
+                    std::io::stdout().flush().ok();
+                }
             }
-        }
-        true
-    });
+            true
+        },
+    );
     if o.json {
         let v = bench_json(&e, &st, &o, BENCH_PROMPT);
         println!("{}", serde_json::to_string(&v).unwrap());
@@ -621,5 +894,60 @@ mod tests {
         assert_eq!(finite(1.5), 1.5);
         assert_eq!(finite(f64::NAN), 0.0);
         assert_eq!(finite(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn npu_flag_accepts_off_and_a_share_between_zero_and_one() {
+        assert_eq!(parse_npu_value("0.25"), Ok(0.25));
+        assert_eq!(parse_npu_value("off"), Ok(0.0));
+        assert_eq!(parse_npu_value("0"), Ok(0.0));
+        assert_eq!(parse_npu_value("1"), Ok(1.0));
+        assert_eq!(parse_npu_value("0.0005"), Ok(0.0005));
+        assert_eq!(parse_npu_value("0.001"), Ok(0.001));
+        assert!(parse_npu_value("0.0004").is_err());
+        assert!(parse_npu_value("").is_err());
+        assert!(parse_npu_value("npu").is_err());
+        assert!(parse_npu_value("-0.1").is_err());
+        assert!(parse_npu_value("1.5").is_err());
+        assert!(parse_npu_value("NaN").is_err());
+        assert!(share_rounds_to_zero(0.0004));
+        assert!(!share_rounds_to_zero(0.0005));
+        assert!(!share_rounds_to_zero(0.0));
+        let m = "m.glint".to_string();
+        let o = parse(&[m.clone(), "--npu".into(), "0.3".into()]);
+        assert_eq!(o.npu, 0.3);
+        let o = parse(&[m.clone(), "--npu".into(), "off".into()]);
+        assert_eq!(o.npu, 0.0);
+    }
+
+    #[test]
+    fn nputest_args_are_validated() {
+        let a = parse_nputest_args(&[]).unwrap();
+        assert_eq!((a.t, a.share, a.json), (16, 0.3, false));
+        let a = parse_nputest_args(&["9".into(), "0.5".into(), "--json".into()]).unwrap();
+        assert_eq!((a.t, a.share, a.json), (9, 0.5, true));
+        let a = parse_nputest_args(&["--json".into(), "16".into(), "1".into()]).unwrap();
+        assert_eq!((a.t, a.share, a.json), (16, 1.0, true));
+        assert!(parse_nputest_args(&["1".into()]).is_err());
+        assert!(parse_nputest_args(&["17".into()]).is_err());
+        assert!(parse_nputest_args(&["x".into()]).is_err());
+        assert!(parse_nputest_args(&["16".into(), "0".into()]).is_err());
+        assert!(parse_nputest_args(&["16".into(), "0.0004".into()]).is_err());
+        let a = parse_nputest_args(&["16".into(), "0.0005".into()]).unwrap();
+        assert_eq!((a.t, a.share), (16, 0.0005));
+        assert!(parse_nputest_args(&["16".into(), "1.2".into()]).is_err());
+        assert!(parse_nputest_args(&["16".into(), "0.3".into(), "extra".into()]).is_err());
+        assert!(parse_nputest_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn nputest_failure_requires_a_real_launch_and_no_disable() {
+        assert!(nputest_failure(0, 1, None).is_none());
+        let no_launch = nputest_failure(3, 3, None).unwrap();
+        assert!(no_launch.contains("no NPU matmul ran"), "{no_launch}");
+        let disabled = nputest_failure(0, 1, Some("HTP graphExecute failed")).unwrap();
+        assert!(disabled.contains("HTP graphExecute failed"), "{disabled}");
+        let both = nputest_failure(0, 0, Some("HTP failed")).unwrap();
+        assert!(both.contains("NPU disabled during nputest"), "{both}");
     }
 }
