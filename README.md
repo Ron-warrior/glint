@@ -19,9 +19,10 @@ is the latest release (v0.3.6). All releases are on the
 
 - `glint-core` engine: `.glint` container, Q4/INT8 kernels (NEON SDOT and i8mm SMMLA),
   layer streaming with an in-RAM residency plan, KV cache with session save/load,
-  DFlash-2 speculative decoding plus an n-gram fallback, and OpenCL GPU offload.
+  DFlash-2 speculative decoding plus an n-gram fallback, OpenCL GPU offload, and
+  Hexagon NPU (QNN HTP) offload for the Poco F6's v73 NPU.
 - `glint` CLI and local OpenAI-compatible HTTP server: `convert`, `chat`, `serve`,
-  `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `kbench`, `tokenize`,
+  `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `nputest`, `kbench`, `tokenize`,
   `logits`. Unit tests cover `glint-core` and the server (`cargo test --release
   -p glint-core -p glint`). `glint bench --json` prints one JSON object with the
   measured run, and `glint serve` accepts an optional bearer token (`--token` or
@@ -45,8 +46,12 @@ is the latest release (v0.3.6). All releases are on the
 
 **Not done, or limited**
 
-- The vision encoder is not implemented and not run. The NPU is not used (`glint diag`
-  reports why).
+- The vision encoder is not implemented and not run. The Hexagon NPU path needs the
+  proprietary Qualcomm QNN HTP runtime libraries, which are not in this repository:
+  build the APK with `QNN_SDK_ROOT=...` (`scripts/stage-qnn.sh`) or point
+  `GLINT_QNN_LIB` at `libQnnHtp.so`. Without them `glint diag` reports the NPU as
+  unavailable and the engine stays on CPU/GPU. `glint nputest` and the speed test
+  validate the NPU only on a real phone; the repository has no phone result yet.
 - Release APKs are signed by CI with a private key kept outside the repository, only
   in GitHub Actions secrets. The signing key changed in v0.3.5: builds up to v0.3.4
   were signed with a key that was public in the repository and must not be trusted,
@@ -125,21 +130,32 @@ Both model repositories are public and not gated at the time of writing.
    reports `accepted`/`drafted` counts in its stats. If the drafter is absent or fails
    to load, the engine falls back to n-gram lookup drafting (`--draft 0` or
    `--drafter none` disables drafting). No speedup number is measured or recorded here.
-5. **Tuning, GPU and thermal/watchdog behaviour.** `glint tune <model>` or the app's
+5. **Tuning, GPU, NPU and thermal/watchdog behaviour.** `glint tune <model>` or the app's
    **Speed test** measures flash reads (direct vs buffered, 4–16 lanes, 1–8 MB chunks),
-   compute thread counts and Adreno GPU shares, then writes `glint-tune.json` next to
-   the model. The app's speed test also applies threads and GPU share live, rebuilds
-   the RAM plan to the new budget (and keeps the old plan if swap grows by more than
-   0.15 GB), times a 48-token reply with thinking off, and deletes that temporary
-   session. The GPU path loads OpenCL at runtime, keeps weights in fine-grained shared
-   memory and splits multi-token matmul rows between GPU and big cores; it is only
-   enabled when tuning stored a positive GPU share after a CPU-vs-GPU check passed
-   (max relative error must stay below `1e-4`). Single-token decode stays on the CPU.
-   The bionic Android build is the one that can load the vendor OpenCL driver; the
-   static musl build is the fallback for Termux / adb shell. A watchdog checks swapped
-   memory every 15 s and lowers the RAM plan by the swapped amount + 0.5 GB (down to
-   the minimum plan) when it exceeds 0.25 GB. The Adreno GPU is not used at all unless
-   the speed test turns it on.
+   compute thread counts, Adreno GPU shares and Hexagon NPU shares, then writes
+   `glint-tune.json` next to the model. The app's speed test also applies threads and
+   the chosen accelerator live, rebuilds the RAM plan to the new budget (and keeps the
+   old plan if swap grows by more than 0.15 GB), times a 48-token reply with thinking
+   off, and deletes that temporary session. The GPU path loads OpenCL at runtime, keeps
+   weights in fine-grained shared memory and splits multi-token matmul rows between GPU
+   and big cores; it is only enabled when tuning stored a positive GPU share after a
+   CPU-vs-GPU check passed (max relative error must stay below `1e-4`). The NPU path
+   loads Qualcomm QNN HTP at runtime (`libQnnHtp.so`, bundled from the QNN SDK or set
+   with `GLINT_QNN_LIB`) and splits multi-token matmul output rows between NPU and big
+   cores. Each 256-column group becomes a symmetric INT4 (unpacked int8, bitwidth 4)
+   per-channel MatMul with updateable static weights; Meta's fractional fp16 offset is
+   applied exactly by an fp32 CPU correction `(8 + off) * s * sum(xq)`, and up to four
+   fp16 partial sums per matrix are summed on the CPU in fp32. Graph shapes are built
+   once and weights stream into them with `QnnTensor_updateGraphTensors`. The LM head
+   (202k rows) and single-token decode stay on the CPU. Tuning only stores a positive
+   NPU share after a CPU-vs-NPU check passed (max relative error must stay below `3e-3`,
+   because HTP matrix outputs are fp16); the speed test compares the NPU, GPU and CPU
+   estimates and enables one accelerator at a time. The bionic Android build is the
+   one that can load the vendor OpenCL driver and bundled QNN libraries; the static
+   musl build is the fallback for Termux / adb shell. A watchdog checks swapped memory
+   every 15 s and lowers the RAM plan by the swapped amount + 0.5 GB (down to the
+   minimum plan) when it exceeds 0.25 GB. Neither accelerator is used unless the speed
+   test or `--gpu` / `--npu` turns it on.
 6. **Chat format, cache reuse and sessions.** `chat.rs` implements the text chat
    template from the model repository (text chats without tools), including the
    `to=self` reasoning channel. Reasoning effort is written into the system prompt as a
@@ -175,21 +191,25 @@ Both model repositories are public and not gated at the time of writing.
 Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
 `glint serve`; `--token` overrides it), `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
 `GLINT_IO_PAR`, `GLINT_CHUNK_MB`, `GLINT_DEBUG=1`, `GLINT_FIXED_SEED=1` (with
-`--seed N` for repeatable sampling), and `GLINT_TEXT` for `glint logits`.
+`--seed N` for repeatable sampling), `GLINT_TEXT` for `glint logits`,
+`GLINT_QNN_LIB` / `GLINT_QNN_LIB_DIR` (path to `libQnnHtp.so` or its directory),
+`GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
 
 ## Layout
 
 - `crates/glint-core/src/` — engine: `format.rs` (`.glint` container, `fetchplan`),
   `store.rs` (residency plan, streaming), `model.rs` (forward pass, KV cache),
   `q4.rs` (kernels), `engine.rs` (generation, sessions), `draft.rs` (DFlash-2 drafter
-  and n-gram fallback), `gpu.rs` (OpenCL), `diag.rs` (tuner and system report),
+  and n-gram fallback), `gpu.rs` (OpenCL), `npu.rs` (QNN HTP Hexagon NPU),
+  `diag.rs` (tuner and system report),
   `chat.rs`, `tokenizer.rs`, `sampler.rs`, `config.rs`, `num.rs`, `pool.rs`,
   `cpu.rs`, `mmap.rs`, `safetensors.rs`.
 - `crates/glint/src/` — `main.rs` (CLI) and `server.rs` (local HTTP server).
 - `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
   foreground service, model downloader, HTTP client, chat store.
 - `scripts/` — shared `android-kit` build scripts (`version.sh`, `apk-build.sh`,
-  `apk-publish.sh`) used by local builds and CI.
+  `apk-publish.sh`) used by local builds and CI, plus `stage-qnn.sh` to bundle the
+  proprietary Qualcomm QNN HTP libraries when `QNN_SDK_ROOT` is set.
 - `docs/BENCHMARKS.md` — commands to measure speed on a Poco F6 and an empty results
   table.
 - `tools/reference.py` — independent NumPy reference for the text forward pass.
@@ -279,6 +299,11 @@ bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 # To package an engine binary that is already built (this is what CI does with
 # the engine from the 'engine' job), pass --engine instead of --rust-bin:
 bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
+
+# Optional: bundle the Hexagon NPU runtime (proprietary QNN SDK, not in the repo).
+# stage-qnn.sh copies the aarch64-android QNN HTP libraries and the Hexagon v73
+# skel library into jniLibs; without them the APK stays on CPU/GPU.
+QNN_SDK_ROOT=/path/to/qairt bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 
 # Optional static musl engine for Termux / adb shell:
 cargo build --release --target aarch64-unknown-linux-musl
@@ -410,14 +435,17 @@ numbers are measured on a phone.
 - **Accuracy:** no full-model perplexity, task score or stored full-model comparison
   against `tools/reference.py` or a bf16 reference exists in this repository. The
   stored tests cover the Q4 kernel against a scalar fp32 reference, KV session
-  round-trip, f16 conversion, server request parsing and optional token auth; the GPU
-  self-test compares the GPU path with the CPU path and only enables the GPU when the
-  max relative error is below `1e-4`.
+  round-trip, f16 conversion, QNN FFI layout, NPU weight staging + correction math,
+  server request parsing and optional token auth; the GPU self-test compares the GPU
+  path with the CPU path and only enables the GPU when the max relative error is below
+  `1e-4`; the NPU self-test does the same with a `3e-3` threshold because HTP matrix
+  outputs are fp16.
 - **Other devices:** only the Poco F6 / Redmi Turbo 3 (12 GB) is the stated target.
   Snapdragon kernels, GPU tuning, thermal throttling, battery use and HyperOS
   behaviour on other phones or versions are untested.
-- **Vision and NPU:** image/video input is not supported, and the Hexagon NPU is not
-  used.
+- **Vision and NPU:** image/video input is not supported. The Hexagon NPU path is
+  implemented and has a self-test, but its speed, accuracy and thermal behaviour on a
+  Poco F6 are not measured yet; numbers stay out of the table until measured.
 - **Security:** `glint serve` has optional bearer-token authentication (`--token` or
   `GLINT_TOKEN`), off by default, and no TLS or rate limiting. The token is sent in
   plain HTTP; use it only on localhost or a trusted network. The server binds

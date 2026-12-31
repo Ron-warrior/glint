@@ -12,6 +12,7 @@ pub mod engine;
 pub mod format;
 pub mod mmap;
 pub mod model;
+pub mod npu;
 pub mod num;
 pub mod pool;
 pub mod q4;

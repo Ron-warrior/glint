@@ -59,7 +59,13 @@ android {
     buildFeatures { compose = true }
     // The Rust engine ships as an executable named libglint.so so Android
     // extracts it to nativeLibraryDir, the one place an app may exec binaries.
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // QNN's Hexagon skeleton carries a signature/CRC; stripping breaks it.
+            keepDebugSymbols += "**/libQnnHtpV*Skel.so"
+        }
+    }
 }
 
 dependencies {

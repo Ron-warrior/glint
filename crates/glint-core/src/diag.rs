@@ -25,12 +25,13 @@ pub struct Tune {
     pub chunk_mb: usize,
     pub threads: usize,
     pub gpu_share: f32,
+    pub npu_share: f32,
     pub budget_gb: Option<f64>,
 }
 
 impl Default for Tune {
     fn default() -> Self {
-        Tune { direct: true, lanes: 8, chunk_mb: 2, threads: crate::cpu::default_threads(), gpu_share: 0.0, budget_gb: None }
+        Tune { direct: true, lanes: 8, chunk_mb: 2, threads: crate::cpu::default_threads(), gpu_share: 0.0, npu_share: 0.0, budget_gb: None }
     }
 }
 
@@ -40,15 +41,15 @@ pub fn tune_path(model: &Path) -> PathBuf {
 
 impl Tune {
     /// Format version. v1 files were tuned when a CPU-time quota hid half the
-    /// cores, so their thread count is not trusted.
-    pub const VERSION: u64 = 2;
+    /// cores, so their thread count is not trusted. v3 adds the NPU share.
+    pub const VERSION: u64 = 3;
     pub fn load(model: &Path) -> Option<Tune> {
         let v: Value = serde_json::from_slice(&std::fs::read(tune_path(model)).ok()?).ok()?;
         let d = Tune::default();
         let all = crate::cpu::topology().all.len().max(1);
         let ver = v["version"].as_u64().unwrap_or(1);
         let saved = v["threads"].as_u64().map(|x| x as usize).filter(|&x| x >= 1);
-        let threads = if ver >= Tune::VERSION {
+        let threads = if ver >= 2 {
             saved.unwrap_or(d.threads)
         } else {
             // keep the old tuned count if it was already at least the big cores
@@ -61,13 +62,14 @@ impl Tune {
             chunk_mb: v["chunk_mb"].as_u64().map(|x| x as usize).unwrap_or(d.chunk_mb),
             threads,
             // v1 GPU share was measured against the broken 3-thread CPU result
-            gpu_share: if ver >= Tune::VERSION { v["gpu_share"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 },
+            gpu_share: if ver >= 2 { v["gpu_share"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 },
+            npu_share: if ver >= 3 { v["npu_share"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 },
             budget_gb: v["budget_gb"].as_f64(),
         })
     }
     pub fn save(&self, model: &Path) -> std::io::Result<()> {
         let v = json!({"version": Tune::VERSION, "direct": self.direct, "lanes": self.lanes, "chunk_mb": self.chunk_mb,
-                       "threads": self.threads, "gpu_share": self.gpu_share, "budget_gb": self.budget_gb});
+                       "threads": self.threads, "gpu_share": self.gpu_share, "npu_share": self.npu_share, "budget_gb": self.budget_gb});
         std::fs::write(tune_path(model), serde_json::to_vec_pretty(&v).unwrap())
     }
     /// Apply the flash settings (threads, GPU and budget are applied by the loader).
@@ -162,7 +164,7 @@ pub fn thermal() -> Value {
     json!(out)
 }
 
-/// Can this process reach the Hexagon NPU at all?
+/// Can this process reach the Hexagon NPU, and is the QNN HTP backend loaded?
 pub fn npu() -> Value {
     let nodes = ["/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure", "/dev/adsprpc-smd"];
     let mut found = Vec::new();
@@ -173,10 +175,19 @@ pub fn npu() -> Value {
         }
     }
     let lib = ["/vendor/lib64/libcdsprpc.so", "/system/vendor/lib64/libcdsprpc.so"].iter().any(|p| Path::new(p).exists());
-    let usable = found.iter().any(|f| f["openable"].as_bool() == Some(true)) && lib;
-    json!({"hexagon": "v73 (Snapdragon 8s Gen 3)", "devices": found, "fastrpc_lib": lib, "reachable": usable,
-           "used": false,
-           "why_not_used": "Meta's 4-bit format needs fp16 offsets per group that Qualcomm's NPU toolkit can't hold exactly, and HyperOS blocks custom NPU code from apps (unsigned PD)."})
+    let reachable = found.iter().any(|f| f["openable"].as_bool() == Some(true)) && lib;
+    let available = crate::npu::get().is_some();
+    let used = crate::npu::share() > 0.0;
+    let why = if used {
+        Value::Null
+    } else if available {
+        json!("available; the speed test or --npu <share> turns it on")
+    } else {
+        json!(crate::npu::unavailable_reason().unwrap_or_else(|| crate::npu::describe()))
+    };
+    json!({"hexagon": "v73 (Snapdragon 8s Gen 3)", "devices": found, "fastrpc_lib": lib, "reachable": reachable,
+           "available": available, "backend": crate::npu::describe(), "used": used, "share": crate::npu::share(),
+           "why_not_used": why})
 }
 
 pub fn system() -> Value {
@@ -302,6 +313,40 @@ fn gpu_check(pool: &Pool, l: &SynthLayer, t: usize) -> f64 {
     worst
 }
 
+/// Max relative error of NPU+CPU split vs CPU only on the synthetic layer.
+const NPU_MAX_ERROR: f64 = 3e-3;
+
+fn npu_check(pool: &Pool, l: &SynthLayer, t: usize) -> Option<f64> {
+    let before = crate::npu::LAUNCHES.load(Ordering::Relaxed);
+    let mut worst = 0f64;
+    for w in l.ws.iter().take(2) {
+        let x: Vec<f32> = (0..t * w.k).map(|i| ((i * 40503) % 997) as f32 / 498.0 - 1.0).collect();
+        let mut a = QAct::new();
+        a.quantize(&x, t, w.k);
+        let keep = crate::npu::share();
+        crate::npu::set_share(0.0);
+        let mut cpu = vec![0f32; t * w.n];
+        matmul(pool, w, &a, &mut cpu);
+        crate::npu::set_share(keep);
+        let mut mix = vec![0f32; t * w.n];
+        matmul(pool, w, &a, &mut mix);
+        let scale = cpu.iter().fold(0f64, |m, v| m.max(v.abs() as f64)).max(1e-6);
+        let mut shown = 0;
+        for (i, (x, y)) in cpu.iter().zip(&mix).enumerate() {
+            let e = ((x - y).abs() as f64) / scale;
+            if e > 1e-3 && shown < 6 && std::env::var_os("GLINT_NPU_DEBUG").is_some() {
+                eprintln!("[npu] n={} t={} row={} cpu={x} npu={y}", w.n, i / w.n, i % w.n);
+                shown += 1;
+            }
+            worst = worst.max(e);
+        }
+    }
+    if crate::npu::LAUNCHES.load(Ordering::Relaxed) == before {
+        return None;
+    }
+    Some(worst)
+}
+
 pub struct TuneReport {
     pub tune: Tune,
     pub report: Value,
@@ -312,6 +357,9 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     let h = crate::format::read_header(model)?;
     let mut t = prev.clone();
     let mut rep = json!({});
+    // Measure with both accelerators off; the caller restores what was running.
+    let saved_npu = crate::npu::save_state();
+    let _ = crate::npu::enable(0.0);
     // ---- flash ----
     let layer_bytes = h.layers.iter().map(|r| r.len).max().unwrap_or(0) as usize;
     let mut buf = AlignedBuf::new(layer_bytes);
@@ -391,6 +439,11 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     }
     rep["cpu"] = json!({"best_threads": t.threads, "tried": cpu_rows});
 
+    // rough pass estimate: streaming ~80% of the layers vs compute, whichever is slower
+    let stream_gb = h.layers.iter().map(|r| r.len).sum::<u64>() as f64 * 0.8 / 1e9;
+    let est = |gbps: f64, compute: f64| (stream_gb / gbps.max(0.01)).max(compute);
+    let cpu_pass = est(best, best_pass);
+
     // ---- GPU ----
     let mut gpu_rows = Vec::new();
     t.gpu_share = 0.0;
@@ -408,10 +461,7 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
         let ok_share = crate::gpu::enable(0.3);
         let err = if ok_share { gpu_check(&pool, &gsynth, 9) } else { 1.0 };
         log(&format!("GPU result check: max error {err:.2e}"));
-        // rough pass estimate: streaming ~80% of the layers vs compute, whichever is slower
-        let stream_gb = h.layers.iter().map(|r| r.len).sum::<u64>() as f64 * 0.8 / 1e9;
-        let est = |gbps: f64, compute: f64| (stream_gb / gbps.max(0.01)).max(compute);
-        let base = est(best, best_pass);
+        let base = cpu_pass;
         let mut best_est = base;
         if err < 1e-4 {
             for sh in [0.08f32, 0.15, 0.25, 0.35, 0.5, 0.65] {
@@ -433,7 +483,60 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     } else {
         rep["gpu"] = json!({"device": crate::gpu::describe(), "best_share": 0.0});
     }
+
+    // ---- NPU (Hexagon HTP via QNN) ----
+    t.npu_share = 0.0;
+    let mut npu_rep = json!({"device": crate::npu::describe(), "available": crate::npu::get().is_some(), "best_share": 0.0});
+    if crate::npu::get().is_some() {
+        log(&format!("measuring the NPU: {}", crate::npu::describe()));
+        let pool = Pool::new(t.threads);
+        let nsynth = synth_layer();
+        crate::gpu::enable(0.0);
+        let ok = crate::npu::enable(1.0);
+        let checked = if ok { npu_check(&pool, &nsynth, 9) } else { None };
+        let err = checked.unwrap_or(1.0);
+        if let Some(e) = checked {
+            log(&format!("NPU result check: max error {e:.2e}"));
+            npu_rep["check_error"] = json!((e * 1e6).round() / 1e6);
+        } else {
+            log("NPU graph did not run (QNN HTP updateable weights unavailable?)");
+        }
+        if err < NPU_MAX_ERROR && checked.is_some() {
+            // Full-NPU pass time includes streaming the weights into the updateable graph.
+            let full = layer_secs(&pool, &nsynth, 16) * layers;
+            let c = best_pass;
+            let raw_share = if c + full > 0.0 { c / (c + full) } else { 0.25 };
+            let chosen = ((raw_share.clamp(0.15, 0.9) * 20.0).round() / 20.0).clamp(0.15, 0.9) as f32;
+            // the NPU part scales with its row share; the CPU part scales with the rest
+            let compute = (c * (1.0 - chosen as f64)).max(full * chosen as f64);
+            let npu_pass = est(best, compute);
+            log(&format!(
+                "NPU full pass {:.2} s, share {:.0}% -> compute {:.2} s, pass estimate {:.2} s (CPU only {:.2} s)",
+                full, chosen * 100.0, compute, npu_pass, cpu_pass
+            ));
+            let gpu_pass_best = gpu_rows.iter().filter_map(|r| r["pass_est_s"].as_f64()).fold(f64::INFINITY, f64::min);
+            let gpu_comp_best = gpu_rows.iter().filter_map(|r| r["pass16_s"].as_f64()).fold(f64::INFINITY, f64::min);
+            let npu_better = compute < best_pass * 0.95 && npu_pass <= cpu_pass * 1.02;
+            let gpu_better = t.gpu_share > 0.0 && gpu_pass_best < cpu_pass * 0.95;
+            let pick_npu = npu_better
+                && (!gpu_better
+                    || npu_pass < gpu_pass_best * 0.95
+                    || (compute < gpu_comp_best * 0.95 && npu_pass <= gpu_pass_best * 1.02));
+            if pick_npu {
+                t.npu_share = chosen;
+                t.gpu_share = 0.0;
+            }
+            npu_rep["full_pass16_s"] = json!((full * 100.0).round() / 100.0);
+            npu_rep["estimated_share"] = json!(chosen);
+            npu_rep["estimated_compute_s"] = json!((compute * 100.0).round() / 100.0);
+            npu_rep["estimated_pass_s"] = json!((npu_pass * 100.0).round() / 100.0);
+            npu_rep["best_share"] = json!(t.npu_share);
+        }
+        drop(nsynth);
+    }
+    rep["npu"] = npu_rep;
     crate::gpu::restore_state(saved_cpu);
+    crate::npu::restore_state(saved_npu);
     drop(synth);
     rep["system"] = system();
     // Swapping Glint's weights to flash is slower than streaming them and fights
@@ -458,7 +561,7 @@ pub fn tune(model: &Path, prev: &Tune, budget_gb: f64, mut log: impl FnMut(&str)
     rep["budget_gb"] = json!(effective);
     rep["budget_changed"] = json!(budget_gb > 0.0 && (effective - budget_gb).abs() > 0.2);
     t.save(model).map_err(|e| e.to_string())?;
-    rep["tune"] = json!({"direct": t.direct, "lanes": t.lanes, "chunk_mb": t.chunk_mb, "threads": t.threads, "gpu_share": t.gpu_share});
+    rep["tune"] = json!({"direct": t.direct, "lanes": t.lanes, "chunk_mb": t.chunk_mb, "threads": t.threads, "gpu_share": t.gpu_share, "npu_share": t.npu_share});
     Ok(TuneReport { tune: t, report: rep })
 }
 
@@ -498,7 +601,17 @@ pub fn text_report(v: &Value) -> String {
             s += &format!("  GPU {:.0}%: compute {} s, pass est {} s\n", r["share"].as_f64().unwrap_or(0.0) * 100.0, r["pass16_s"], r["pass_est_s"]);
         }
     }
-    s += &format!("NPU reachable: {}\n", v["system"]["npu"]["reachable"]);
+    if let Some(n) = v.get("npu") {
+        if n["check_error"].is_number() {
+            s += &format!("NPU: {} -> share {:.0}%, result check error {}, full pass {} s, pass est {} s\n",
+                n["device"].as_str().unwrap_or(""), n["best_share"].as_f64().unwrap_or(0.0) * 100.0,
+                n["check_error"], n["full_pass16_s"], n["estimated_pass_s"]);
+        } else {
+            s += &format!("NPU: {} -> not used\n", n["device"].as_str().unwrap_or(""));
+        }
+    } else {
+        s += &format!("NPU reachable: {}\n", v["system"]["npu"]["reachable"]);
+    }
     if let Some(cpus) = v["system"]["cpus"].as_array() {
         let f: Vec<String> = cpus.iter().map(|c| format!("{}/{}", c["cur_mhz"], c["cap_mhz"])).collect();
         s += &format!("Clocks MHz (now/cap): {}\n", f.join(" "));
@@ -517,15 +630,45 @@ pub fn text_report(v: &Value) -> String {
 
 /// GPU self-test on a synthetic layer: (max relative error, CPU-only s, split s) at `t` tokens.
 pub fn gpu_selftest(threads: usize, share: f32, t: usize) -> Result<(f64, f64, f64), String> {
-    if !crate::gpu::enable(share) {
-        return Err(crate::gpu::describe());
-    }
-    let synth = synth_layer();
-    let pool = Pool::new(threads);
-    let err = gpu_check(&pool, &synth, t);
-    crate::gpu::set_share(0.0);
-    let c = layer_secs(&pool, &synth, t);
-    crate::gpu::set_share(share);
-    let g = layer_secs(&pool, &synth, t);
-    Ok((err, c, g))
+    let saved_npu = crate::npu::save_state();
+    crate::npu::set_share(0.0);
+    let out = (|| {
+        if !crate::gpu::enable(share) {
+            return Err(crate::gpu::describe());
+        }
+        let synth = synth_layer();
+        let pool = Pool::new(threads);
+        let err = gpu_check(&pool, &synth, t);
+        crate::gpu::set_share(0.0);
+        let c = layer_secs(&pool, &synth, t);
+        crate::gpu::set_share(share);
+        let g = layer_secs(&pool, &synth, t);
+        Ok((err, c, g))
+    })();
+    crate::npu::restore_state(saved_npu);
+    out
+}
+
+/// NPU self-test on a synthetic layer: (max relative error, CPU-only s, split s) at `t` tokens.
+pub fn npu_selftest(threads: usize, share: f32, t: usize) -> Result<(f64, f64, f64), String> {
+    let saved_npu = crate::npu::save_state();
+    let saved_gpu = crate::gpu::save_state();
+    crate::gpu::enable(0.0);
+    let out = (|| {
+        if !crate::npu::enable(share) {
+            return Err(crate::npu::describe());
+        }
+        let synth = synth_layer();
+        let pool = Pool::new(threads);
+        let err = npu_check(&pool, &synth, t)
+            .ok_or_else(|| "QNN HTP graph did not run (set GLINT_NPU_DEBUG=1 for the QNN error)".to_string())?;
+        crate::npu::set_share(0.0);
+        let c = layer_secs(&pool, &synth, t);
+        crate::npu::set_share(share);
+        let g = layer_secs(&pool, &synth, t);
+        Ok((err, c, g))
+    })();
+    crate::npu::restore_state(saved_npu);
+    crate::gpu::restore_state(saved_gpu);
+    out
 }

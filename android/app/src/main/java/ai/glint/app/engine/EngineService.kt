@@ -48,8 +48,30 @@ class EngineService : Service() {
         if (Prefs.threads(this) > 0) cmd += listOf("--threads", Prefs.threads(this).toString())
         if (budget > 0f) cmd += listOf("--budget-gb", budget.toString())
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-        // lets the engine find the Adreno OpenCL driver (it falls back to the CPU if it can't)
-        pb.environment()["LD_LIBRARY_PATH"] = "/vendor/lib64:/system/vendor/lib64:/system/lib64"
+        // lets the engine find the Adreno OpenCL driver and bundled QNN HTP NPU
+        // libraries (it falls back to the CPU if it can't)
+        val libDir = applicationInfo.nativeLibraryDir
+        pb.environment()["LD_LIBRARY_PATH"] = "$libDir:/vendor/lib64:/system/vendor/lib64:/system/lib64"
+        // FastRPC looks for the Hexagon HTP skel library on this path. The app's
+        // native library dir works when world-readable; also try the shared
+        // /data/local/tmp location used by QNN sample apps.
+        val dspDir = File("/data/local/tmp/glint-qnn")
+        runCatching {
+            dspDir.mkdirs()
+            dspDir.setReadable(true, false)
+            dspDir.setExecutable(true, false)
+            for (name in listOf("libQnnHtpV73Skel.so", "libQnnHtpV73Stub.so", "libQnnHtpV73CalculatorStub.so")) {
+                val src = File(libDir, name)
+                val dst = File(dspDir, name)
+                if (src.exists() && (!dst.exists() || dst.length() != src.length())) {
+                    src.copyTo(dst, overwrite = true)
+                    dst.setReadable(true, false)
+                    dst.setExecutable(true, false)
+                }
+            }
+        }
+        pb.environment()["ADSP_LIBRARY_PATH"] =
+            "${dspDir.absolutePath};$libDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp"
         pb.redirectOutput(File(filesDir, "engine.log"))
         proc = pb.start()
         wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)

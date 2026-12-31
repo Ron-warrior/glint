@@ -37,6 +37,7 @@ object GlintClient {
         val swappedGb: Double = 0.0,
         val flashSwapGb: Double = 0.0,
         val gpuShare: Double = 0.0,
+        val npuShare: Double = 0.0,
         // speed test
         val tuneState: String = "",
         val tuneMessage: String = "",
@@ -68,6 +69,7 @@ object GlintClient {
                 swappedGb = live?.optDouble("engine_swapped_gb") ?: 0.0,
                 flashSwapGb = live?.optDouble("flash_swap_gb") ?: 0.0,
                 gpuShare = live?.optDouble("gpu_share") ?: 0.0,
+                npuShare = live?.optDouble("npu_share") ?: 0.0,
                 tuneState = tune?.optString("state") ?: "",
                 tuneMessage = tune?.optString("message") ?: "",
                 tuneText = tune?.optString("text") ?: "",

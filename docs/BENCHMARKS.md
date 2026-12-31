@@ -31,7 +31,7 @@ adb shell chmod 755 /data/local/tmp/glint
 ```
 
 The engine reads `glint-tune.json` next to the model, so a previous speed test
-changes the threads, GPU share and RAM budget that `glint bench` uses. Record in
+changes the threads, GPU/NPU share and RAM budget that `glint bench` uses. Record in
 the table whether a tuning file was present.
 
 On Android 11 and later some phones block shell access to
@@ -50,8 +50,8 @@ two engines in RAM give false numbers and can make Android swap memory.
    "Waiting for the engine…" until the engine is ready).
 3. Keep Glint open on this screen until the test finishes. The speed test measures flash
    reads (direct and buffered, lanes, chunk sizes), compute thread counts
-   (4–8 threads) and Adreno GPU shares, applies the new threads, GPU share and
-   RAM plan live, and times a 48-token reply with thinking off.
+   (4–8 threads), Adreno GPU shares and Hexagon NPU shares, applies the new threads,
+   chosen accelerator and RAM plan live, and times a 48-token reply with thinking off.
 4. When the panel shows **Tuned for this phone**, tap **Copy report** and keep
    the text with the results table.
 
@@ -81,7 +81,7 @@ The JSON object has these fields:
 
 - `schema` (1), `version` (glint version)
 - `config`: `model`, `ctx`, `ring`, `draft_max`, `drafter`, `drafter_gb`,
-  `gpu_share`, `effort`, `max_new`, `prompt`, `sampler` (`temperature`,
+  `gpu_share`, `npu_share`, `effort`, `max_new`, `prompt`, `sampler` (`temperature`,
   `top_p`, `top_k`, `seed`)
 - `thread_counts`: `compute`, `default_big_cores`, `cpu`
 - `prefill`: `prompt_tokens`, `reused_tokens`, `seconds`, `tok_s`

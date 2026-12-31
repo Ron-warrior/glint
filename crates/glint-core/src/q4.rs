@@ -226,9 +226,15 @@ fn matmul_view(pool: &Pool, w: &Q4, a: &QActView, out: &mut [f32]) {
         return;
     }
     let rows_per_task = if a.t == 1 { 32 } else { 16 };
-    // the Adreno GPU takes the tail rows (if enabled), the big cores the rest
-    let gpu = crate::gpu::split(w, a);
-    let n_cpu = gpu.as_ref().map(|g| g.0).unwrap_or(w.n);
+    // the Hexagon NPU (if enabled) takes the tail rows; otherwise the Adreno
+    // GPU may, and the big cores do the rest
+    let npu = crate::npu::split(w, a);
+    let gpu = if npu.is_some() { None } else { crate::gpu::split(w, a) };
+    let n_cpu = npu
+        .as_ref()
+        .map(|(r0, _)| *r0)
+        .or_else(|| gpu.as_ref().map(|g| g.0))
+        .unwrap_or(w.n);
     let tasks = n_cpu.div_ceil(rows_per_task);
     let outp = SendPtr(out.as_mut_ptr());
     pool.run(tasks, |task| {
@@ -237,7 +243,18 @@ fn matmul_view(pool: &Pool, w: &Q4, a: &QActView, out: &mut [f32]) {
         let o = outp;
         unsafe { kernel_rows(w, a, r0, r1, o.0) }
     });
-    if let Some((_, finish)) = gpu {
+    if let Some((r0, job)) = npu {
+        if !job.finish(out) {
+            // NPU execution failed: recompute its rows on the CPU.
+            let tasks = (w.n - r0).div_ceil(rows_per_task);
+            pool.run(tasks, |task| {
+                let s = r0 + task * rows_per_task;
+                let e = (s + rows_per_task).min(w.n);
+                let o = outp;
+                unsafe { kernel_rows(w, a, s, e, o.0) }
+            });
+        }
+    } else if let Some((_, finish)) = gpu {
         finish(out);
     }
 }

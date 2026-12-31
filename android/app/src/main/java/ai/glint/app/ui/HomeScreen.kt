@@ -77,7 +77,11 @@ fun HomeScreen(vm: ChatViewModel, onBack: () -> Unit) {
                     Small(if (s.drafter) "DFlash-2 drafter on" else "Drafter off: download it from the chat to speed up replies")
                 } else Small("Appears after your next reply.")
                 if (s.cpu.isNotEmpty()) { Spacer(Modifier.height(6.dp)); Small("${s.threads} compute threads · ${s.cpu}") }
-                Small(if (s.gpuShare > 0) "Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100) else "GPU not in use (the speed test turns it on if it helps)")
+                when {
+                    s.npuShare > 0 -> Small("Hexagon NPU takes %.0f%% of each check".format(s.npuShare * 100))
+                    s.gpuShare > 0 -> Small("Adreno GPU takes %.0f%% of each check".format(s.gpuShare * 100))
+                    else -> Small("NPU/GPU not in use (the speed test turns one on if it helps)")
+                }
                 if (s.availableGb > 0) Small("%.1f GB RAM free".format(s.availableGb))
             }
             PhoneSetupPanel(vm)

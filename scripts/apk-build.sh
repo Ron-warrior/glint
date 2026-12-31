@@ -84,6 +84,11 @@ fi
     echo "no engine in $ENGINE_DEST/libglint.so (pass --rust-bin NAME or --engine PATH)" >&2
     exit 1
 }
+# Optional: bundle the Qualcomm QNN HTP runtime for the Hexagon NPU when a QNN
+# SDK is provided (it is proprietary and not in this repository).
+if [ -n "${QNN_SDK_ROOT:-}" ] && [ -f "$ROOT/scripts/stage-qnn.sh" ]; then
+    bash "$ROOT/scripts/stage-qnn.sh" "$QNN_SDK_ROOT" "$ENGINE_DEST"
+fi
 
 GRADLE_FILE="$ROOT/android/app/build.gradle.kts"
 [ -f "$GRADLE_FILE" ] || GRADLE_FILE="$ROOT/android/app/build.gradle"

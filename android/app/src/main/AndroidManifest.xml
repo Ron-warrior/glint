@@ -15,8 +15,9 @@
         android:extractNativeLibs="true"
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/Theme.Glint">
-        <!-- Adreno GPU driver (vendor public library) -->
+        <!-- Adreno GPU driver and Hexagon FastRPC (vendor public libraries) -->
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

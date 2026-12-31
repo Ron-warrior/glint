@@ -18,9 +18,10 @@ USAGE:
   glint serve   <model.glint> [options] [--port 8377] [--host 127.0.0.1] [--token VALUE]
   glint bench   <model.glint> [options] [--json]
   glint plan    <model.glint> [--budget-gb N]
-  glint tune    <model.glint>             (measure flash/cores/GPU, writes glint-tune.json)
+  glint tune    <model.glint>             (measure flash/cores/GPU/NPU, writes glint-tune.json)
   glint diag                             (JSON: CPU, memory, NPU report)
   glint gputest [T] [share]              (CPU vs GPU layer check)
+  glint nputest [T] [share]              (CPU vs Hexagon NPU layer check)
   glint kbench  [threads]                (synthetic layer matmul timings)
   glint tokenize <tokenizer.json>        (JSON strings on stdin -> token ids)
   GLINT_TEXT=\"...\" glint logits <model.glint>  (top-5 next-token logits)
@@ -37,6 +38,8 @@ OPTIONS:
   --drafter <dir|none>  DFlash-2 drafter dir (default: <model dir>/assistant)
   --sessions <dir>      where parked chats' caches go (default: <model dir>/sessions)
   --gpu <share|off>     share of each multi-token matmul on the GPU (default: from glint-tune.json)
+  --npu <share|off>     share of each multi-token matmul on the Hexagon NPU (default: from
+                        glint-tune.json; needs the QNN HTP libraries, see scripts/stage-qnn.sh)
   --token <value>       require \"Authorization: Bearer <value>\" on /v1/* (default: GLINT_TOKEN env;
                         unset or empty = off)
   --temp/--top-k/--top-p/--seed  sampling (defaults 1.0 / 64 / 0.95)
@@ -66,6 +69,8 @@ pub struct Opts {
     pub sessions: Option<PathBuf>,
     /// GPU share of each matmul (0 = off); from glint-tune.json unless --gpu is given
     pub gpu: f32,
+    /// Hexagon NPU share of each matmul (0 = off); from glint-tune.json unless --npu is given
+    pub npu: f32,
     /// true when --json was given: bench prints one JSON object
     pub json: bool,
     /// Required bearer token for /v1/* (None = no authentication)
@@ -99,6 +104,7 @@ fn parse(args: &[String]) -> Opts {
         drafter: None,
         sessions: None,
         gpu: 0.0,
+        npu: 0.0,
         json: false,
         token: pick_token(None, std::env::var("GLINT_TOKEN").ok()),
     };
@@ -113,6 +119,7 @@ fn parse(args: &[String]) -> Opts {
         t.apply_io();
         o.threads = t.threads.max(1);
         o.gpu = t.gpu_share;
+        o.npu = t.npu_share;
         if let Some(b) = t.budget_gb {
             o.budget = (b * 1e9) as u64;
         }
@@ -145,6 +152,7 @@ fn parse(args: &[String]) -> Opts {
             "--drafter" => o.drafter = if v == "none" { None } else { Some(v.into()) },
             "--sessions" => o.sessions = Some(v.into()),
             "--gpu" => o.gpu = if v == "off" { 0.0 } else { v.parse().unwrap() },
+            "--npu" => o.npu = if v == "off" { 0.0 } else { v.parse().unwrap() },
             "--token" => o.token = pick_token(Some(v), None),
             x => {
                 eprintln!("unknown option {x}\n{USAGE}");
@@ -160,10 +168,22 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
     let tok = Tokenizer::from_file(&o.tokenizer)?;
     log("tokenizer ready");
     log(&format!("cpu: {}, {} compute threads", glint_core::cpu::describe(), o.threads));
-    if o.gpu > 0.0 && glint_core::gpu::enable(o.gpu) {
-        log(&format!("GPU on: {} takes {:.0}% of each verify matmul", glint_core::gpu::describe(), o.gpu * 100.0));
+    // One accelerator at a time: the NPU takes the tail rows if it is on, else the GPU.
+    let npu_on = o.npu > 0.0 && glint_core::npu::enable(o.npu);
+    if npu_on {
+        glint_core::gpu::enable(0.0);
+        log(&format!("NPU on: {} takes {:.0}% of each verify matmul", glint_core::npu::describe(), o.npu * 100.0));
     } else {
-        log(&format!("GPU off ({})", glint_core::gpu::describe()));
+        if o.npu > 0.0 {
+            log(&format!("NPU requested but unavailable ({})", glint_core::npu::describe()));
+        } else if glint_core::npu::share() > 0.0 {
+            glint_core::npu::enable(0.0);
+        }
+        if o.gpu > 0.0 && glint_core::gpu::enable(o.gpu) {
+            log(&format!("GPU on: {} takes {:.0}% of each verify matmul", glint_core::gpu::describe(), o.gpu * 100.0));
+        } else {
+            log(&format!("GPU off ({})", glint_core::gpu::describe()));
+        }
     }
     let mut budget = o.budget;
     let mut drafter_b = 0u64;
@@ -187,16 +207,30 @@ pub fn load_engine(o: &Opts, log: &mut dyn FnMut(&str)) -> Result<Engine, String
         }
         _ => None,
     };
+    let h = glint_core::format::read_header(&o.model)?;
+    let layer = h.layers.iter().map(|r| r.len).max().unwrap_or(1);
+    let floor = h.lm_head.len + layer * o.ring.max(2) as u64;
     if !o.budget_fixed {
         // A tuned or auto budget is only a wish: never load more than the phone
         // can hold right now, or Android swaps the weights to flash. Keep at
         // least the LM head and the stream buffers so a pass still overlaps.
-        let h = glint_core::format::read_header(&o.model)?;
-        let layer = h.layers.iter().map(|r| r.len).max().unwrap_or(1);
-        let floor = h.lm_head.len + layer * o.ring.max(2) as u64;
         let room = auto_budget((glint_core::diag::RESERVE_GB * 1e9) as u64).saturating_sub(drafter_b);
         budget = budget.min(room).max(floor);
         log(&format!("RAM budget for this start: {:.1} GB (weights + drafter)", (budget + drafter_b) as f64 / 1e9));
+    }
+    if npu_on {
+        let reserve = glint_core::npu::reserve_bytes(&h.config, o.npu);
+        if reserve > 0 {
+            let before = budget;
+            budget = budget.saturating_sub(reserve).max(floor);
+            if before > budget {
+                log(&format!("NPU weight buffers reserve {:.2} GB of RAM", (before - budget) as f64 / 1e9));
+            }
+        }
+        match glint_core::npu::prewarm(&h.config) {
+            Ok(()) => log("NPU graphs ready"),
+            Err(e) => log(&format!("NPU graph preparation failed for some shapes: {e}")),
+        }
     }
     let store = Store::open(&o.model, budget, o.ring, |m| log(m))?;
     let model = Model::new(store, o.threads);
@@ -338,6 +372,14 @@ fn main() {
                 Err(e) => println!("GPU {e}"),
             }
         }
+        "nputest" => {
+            let t: usize = rest.first().and_then(|x| x.parse().ok()).unwrap_or(16);
+            let share: f32 = rest.get(1).and_then(|x| x.parse().ok()).unwrap_or(0.3);
+            match glint_core::diag::npu_selftest(glint_core::cpu::default_threads(), share, t) {
+                Ok((e, c, g)) => println!("{}\nmax rel error {e:.3e} | layer cpu {:.1} ms, cpu+npu({share}) {:.1} ms | npu launches {}", glint_core::npu::describe(), c * 1e3, g * 1e3, glint_core::npu::LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)),
+                Err(e) => println!("NPU {e}"),
+            }
+        }
         "tokenize" => {
             // glint tokenize <tokenizer.json>  (reads lines of JSON strings on stdin)
             if rest.is_empty() {
@@ -469,6 +511,7 @@ fn bench_json(e: &Engine, st: &glint_core::engine::Stats, o: &Opts, prompt: &str
             "drafter": e.drafter.is_some(),
             "drafter_gb": finite(drafter_gb),
             "gpu_share": finite(glint_core::gpu::share() as f64),
+            "npu_share": finite(glint_core::npu::share() as f64),
             "effort": "low",
             "max_new": BENCH_MAX_NEW,
             "prompt": prompt,

@@ -8,7 +8,8 @@ Shared Android build and release steps copied from
 | --- | --- | --- |
 | `version.sh` | `bin/version.sh` | none |
 | `apk-publish.sh` | `bin/apk-publish.sh` | none |
-| `apk-build.sh` | `bin/apk-build.sh` | glint's engine is a Rust binary, not a library: `--rust-bin glint` cross-compiles the binary (release profile, NDK clang, API 29 default) and `--engine <path>` installs a prebuilt bionic binary, both as `jniLibs/arm64-v8a/libglint.so`; the `--rust-lib` option is removed. Runs `./gradlew` when the repo has a wrapper, otherwise `gradle`. Debug output is named `<app>-<version>-debug.apk` so a debug APK cannot be published by accident; release output keeps the kit name `<app>-<version>.apk`. Prints the APK byte size. Reports only whether the `GLINT_KEYSTORE_*` variables are set, never their values. |
+| `apk-build.sh` | `bin/apk-build.sh` | glint's engine is a Rust binary, not a library: `--rust-bin glint` cross-compiles the binary (release profile, NDK clang, API 29 default) and `--engine <path>` installs a prebuilt bionic binary, both as `jniLibs/arm64-v8a/libglint.so`; the `--rust-lib` option is removed. Runs `./gradlew` when the repo has a wrapper, otherwise `gradle`. Debug output is named `<app>-<version>-debug.apk` so a debug APK cannot be published by accident; release output keeps the kit name `<app>-<version>.apk`. Prints the APK byte size. Reports only whether the `GLINT_KEYSTORE_*` variables are set, never their values. When `QNN_SDK_ROOT` is set, calls `stage-qnn.sh` to bundle the proprietary Qualcomm QNN HTP libraries for the Hexagon NPU. |
+| `stage-qnn.sh` | glint | Copies the aarch64-android QNN HTP libraries and the Hexagon v73 skel from a Qualcomm AI Engine Direct SDK into `jniLibs/arm64-v8a` (the SDK is not redistributed here). |
 | `selftest.sh` | `tests/selftest.sh` | paths adjusted to `scripts/`; example versions updated |
 
 ## Usage

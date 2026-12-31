@@ -199,6 +199,7 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
             s["live"] = json!({
                 "available_gb": m["available_gb"], "engine_swapped_gb": m["engine_swapped_gb"],
                 "flash_swap_gb": m["flash_swap_gb"], "gpu_share": glint_core::gpu::share(),
+                "npu_share": glint_core::npu::share(),
             });
             respond(&mut c, 200, &s)
         }
@@ -712,7 +713,18 @@ fn run_tune(st: Arc<State>) {
             engine.model.set_threads(fresh.threads);
             log(&format!("switched to {} compute threads", fresh.threads));
         }
-        glint_core::gpu::enable(fresh.gpu_share);
+        // One accelerator at a time: NPU wins when tuning gave it a share.
+        if fresh.npu_share > 0.0 && glint_core::npu::enable(fresh.npu_share) {
+            glint_core::gpu::enable(0.0);
+            log(&format!("Hexagon NPU takes {:.0}% of each verify matmul", fresh.npu_share * 100.0));
+            match glint_core::npu::prewarm(&engine.model.cfg) {
+                Ok(()) => log("NPU graphs ready"),
+                Err(e) => log(&format!("NPU graph preparation failed for some shapes: {e}")),
+            }
+        } else {
+            glint_core::npu::enable(0.0);
+            glint_core::gpu::enable(fresh.gpu_share);
+        }
         // Apply the new RAM budget right away by rebuilding the residency plan in place.
         let path = st.opts.model.clone();
         let old_total = cur_weights + drafter_b;
@@ -796,14 +808,15 @@ fn run_tune(st: Arc<State>) {
     }
     drop(guard);
     let text = glint_core::diag::text_report(&rep);
+    let accel = if glint_core::npu::share() > 0.0 { "NPU" } else { "GPU" };
     let note = if rep["budget_applied"].as_bool() == Some(true) {
-        "Threads, GPU and the new RAM plan are active now."
+        format!("Threads, {accel} and the new RAM plan are active now.")
     } else if rep["budget_kept"].as_bool() == Some(true) {
-        "Threads and GPU are active now. The new RAM plan caused swap, so the old plan was kept."
+        format!("Threads and {accel} are active now. The new RAM plan caused swap, so the old plan was kept.")
     } else if rep["budget_changed"].as_bool() == Some(true) {
-        "Threads and GPU are active now. Restart the engine to apply the new RAM budget."
+        format!("Threads and {accel} are active now. Restart the engine to apply the new RAM budget.")
     } else {
-        "Threads, GPU and the RAM plan are active now."
+        format!("Threads, {accel} and the RAM plan are active now.")
     };
     let mut stt = st.status.lock().unwrap();
     if let Some(p) = plan {
