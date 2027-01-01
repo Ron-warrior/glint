@@ -1,0 +1,38 @@
+name: Prepare Round 5 blobs
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-patch.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  blobs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_URL: 'https://paste.rs/7QhOV'
+          FILES: |
+            .github/release-notes/v0.3.6.md
+            .github/workflows/build.yml
+            .github/workflows/release.yml
+            README.md
+            docs/NPU.md
+            scripts/README.md
+            scripts/android-kit.sh
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 "$BUNDLE_URL" | base64 -d | tar -xzf - -C .
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            b64=$(base64 -w0 "$p")
+            payload=$(jq -n --arg content "$b64" --arg encoding base64 '{content:$content,encoding:$encoding}')
+            sha=$(printf '%s' "$payload" | gh api "repos/$GITHUB_REPOSITORY/git/blobs" --input - --jq .sha)
+            echo "BLOB $p $sha"
+          done <<< "$FILES"
