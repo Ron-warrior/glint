@@ -4,18 +4,18 @@
 #   android-kit.sh <script> [args...]
 #   android-kit.sh dir
 #
-# <script> is one of version.sh, apk-build.sh, apk-verify.sh, apk-publish.sh or
-# keystore-from-env.sh. The kit is cached under
+# <script> is one of version.sh, apk-build.sh, apk-verify.sh, apk-publish.sh,
+# release-readiness.sh or keystore-from-env.sh. The kit is cached under
 # ${ANDROID_KIT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/android-kit}/<pin>.
 # Set ANDROID_KIT_DIR to use a local android-kit checkout instead (for example
 # during kit development or tests).
 set -euo pipefail
 
-REF=49f73ba2f3302371f8f32758f92091394965f80a
+REF=f979299909a5bfa73f4440910aeff7172e909261
 REPO=https://github.com/Ron-warrior/android-kit.git
 
 usage() {
-    echo "usage: android-kit.sh <version.sh|apk-build.sh|apk-verify.sh|apk-publish.sh|keystore-from-env.sh> [args...]" >&2
+    echo "usage: android-kit.sh <version.sh|apk-build.sh|apk-verify.sh|apk-publish.sh|release-readiness.sh|keystore-from-env.sh> [args...]" >&2
     echo "       android-kit.sh dir" >&2
     exit 2
 }
@@ -60,7 +60,7 @@ fi
 script=$1
 shift
 case "$script" in
-    version.sh|apk-build.sh|apk-verify.sh|apk-publish.sh|keystore-from-env.sh) ;;
+    version.sh|apk-build.sh|apk-verify.sh|apk-publish.sh|release-readiness.sh|keystore-from-env.sh) ;;
     *) echo "android-kit: unknown script: $script" >&2; exit 2 ;;
 esac
 resolve_kit

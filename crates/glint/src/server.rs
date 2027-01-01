@@ -4,7 +4,7 @@
 use crate::{chat_options, load_engine, Opts};
 use ai_wire::{
     finish_reason, parse_max_tokens, parse_messages as parse_wire_messages, parse_stops,
-    StopFilter, Usage,
+    ProviderAccess, ProviderCapabilities, StopFilter, Usage,
 };
 use glint_core::chat::{Event, Message};
 use glint_core::engine::{Engine, GenParams, Stats};
@@ -161,6 +161,26 @@ fn respond_unauthorized(c: &mut TcpStream) -> std::io::Result<()> {
     )
 }
 
+/// What this local provider can do, in the shared ai-wire capability shape.
+/// Glint is text-only: it streams replies, does not call tools, has no vision
+/// decoder in this build, and uses the configured `--ctx` as its context
+/// limit. With no `--token` it is free/local; a configured token makes access
+/// keyed.
+fn provider_capabilities(st: &State) -> ProviderCapabilities {
+    let keyed = st.opts.token.as_deref().is_some_and(|t| !t.is_empty());
+    ProviderCapabilities::new(
+        false,
+        true,
+        false,
+        Some(st.opts.ctx),
+        if keyed {
+            ProviderAccess::Keyed
+        } else {
+            ProviderAccess::Free
+        },
+    )
+}
+
 fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
     let st: &State = &sta;
     let mut r = BufReader::new(c.try_clone()?);
@@ -207,6 +227,7 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
         ("OPTIONS", _) => write!(c, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST\r\nConnection: close\r\n\r\n"),
         ("GET", "/v1/status") | ("GET", "/status") => {
             let mut s = st.status.lock().unwrap().clone();
+            s["capabilities"] = provider_capabilities(st).to_json();
             let m = glint_core::diag::memory();
             let (npu_share, npu_disabled_reason) = live_npu_status(
                 glint_core::npu::get().is_some(),
@@ -234,7 +255,23 @@ fn handle(mut c: TcpStream, sta: Arc<State>) -> std::io::Result<()> {
             respond(&mut c, 202, &json!({"ok": true}))
         }
         ("GET", "/health") | ("GET", "/v1/health") => respond(&mut c, 200, &json!({"ok": true, "state": st.status.lock().unwrap()["state"]})),
-        ("GET", "/v1/models") => respond(&mut c, 200, &json!({"object":"list","data":[{"id":"glimmer_1_5","object":"model","owned_by":"meta"}]})),
+        ("GET", "/v1/models") => {
+            let caps = provider_capabilities(st).to_json();
+            respond(
+                &mut c,
+                200,
+                &json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "glimmer_1_5",
+                        "object": "model",
+                        "owned_by": "meta",
+                        "capabilities": caps
+                    }],
+                    "capabilities": caps
+                }),
+            )
+        }
         ("POST", "/v1/forget") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
             if let (Some(id), Ok(mut g)) = (v["session"].as_str(), st.engine.lock()) {
@@ -485,6 +522,39 @@ mod tests {
         assert_eq!(u["completion_tokens"], 30);
         assert_eq!(u["total_tokens"], 42);
         assert!(u["glint"]["tok_s"].is_number());
+    }
+
+    #[test]
+    fn capabilities_are_advertised_on_status_and_models() {
+        let st = state_with_token(None);
+        let r = request(&st, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+        let j = body_json(&r);
+        let caps = &j["data"][0]["capabilities"];
+        assert_eq!(caps["tool_calls"], false);
+        assert_eq!(caps["streaming"], true);
+        assert_eq!(caps["vision"], false);
+        assert_eq!(caps["max_context"], st.opts.ctx);
+        assert_eq!(caps["access"], "free");
+        assert_eq!(caps["free"], true);
+        assert_eq!(caps["keyed"], false);
+        assert_eq!(j["capabilities"], *caps);
+
+        let r = request(&st, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+        let j = body_json(&r);
+        assert!(j["capabilities"]["tool_calls"].is_boolean());
+        assert_eq!(j["capabilities"]["tool_calls"], false);
+        assert_eq!(j["capabilities"]["max_context"], st.opts.ctx);
+
+        let st = state_with_token(Some("tok"));
+        let r = request(
+            &st,
+            "GET /v1/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n",
+        );
+        assert!(status_line(&r).starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(body_json(&r)["capabilities"]["access"], "keyed");
+        assert_eq!(body_json(&r)["capabilities"]["free"], false);
     }
 
     #[test]

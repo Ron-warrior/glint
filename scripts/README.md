@@ -2,12 +2,12 @@
 
 Small glint wrappers around the shared
 [`Ron-warrior/android-kit`](https://github.com/Ron-warrior/android-kit) at the
-pinned commit `49f73ba2f3302371f8f32758f92091394965f80a` (MIT, see
+pinned commit `f979299909a5bfa73f4440910aeff7172e909261` (MIT, see
 `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
 
 | File | Purpose |
 | --- | --- |
-| `android-kit.sh` | Fetches (or reuses) android-kit at the pinned commit into `${ANDROID_KIT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/android-kit}/<pin>` and runs one of its scripts: `version.sh`, `apk-build.sh`, `apk-publish.sh` or `keystore-from-env.sh`. `ANDROID_KIT_DIR` overrides the checkout with a local clone. |
+| `android-kit.sh` | Fetches (or reuses) android-kit at the pinned commit into `${ANDROID_KIT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/android-kit}/<pin>` and runs one of its scripts: `version.sh`, `apk-build.sh`, `apk-verify.sh`, `apk-publish.sh`, `release-readiness.sh` or `keystore-from-env.sh`. `ANDROID_KIT_DIR` overrides the checkout with a local clone. |
 | `apk-build.sh` | Calls android-kit `bin/apk-build.sh` with glint defaults (`--api 29`, engine installed as `libglint.so`) and glint-only steps around it: requires an engine (`--rust-bin glint`, `--engine PATH` or an existing `libglint.so`), and stages the Qualcomm QNN HTP libraries from `QNN_SDK_ROOT` with `stage-qnn.sh` through android-kit's `--prebuilt-jni`; without `QNN_SDK_ROOT` it removes previously staged `libQnn*.so` and `libc++_shared.so` from `jniLibs`. |
 | `stage-qnn.sh` | Copies the QNN HTP runtime for Hexagon v73 from a Qualcomm AI Engine Direct (QAIRT) SDK into `jniLibs/arm64-v8a`: required are `lib/aarch64-android/{libQnnHtp.so,libQnnHtpPrepare.so,libQnnHtpV73Stub.so}` and `lib/hexagon-v73/unsigned/libQnnHtpV73Skel.so`; the script fails with a clear error if any is missing. `libQnnSystem.so` and `libQnnHtpNetRunExtensions.so` are copied when present, and `libc++_shared.so` is copied from the NDK when it can be found (`ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `NDK_HOME` or `GLINT_LIBCXX_SHARED`). Accepts the SDK root or a parent folder with one version folder. The SDK is not redistributed here. |
 | `selftest.sh` | Tests the wrappers and version parsing; needs no Android tools. It fetches the pinned kit (or uses `ANDROID_KIT_DIR`) and uses a fake kit for wrapper option tests. |
@@ -30,8 +30,11 @@ bash scripts/apk-build.sh --app glint --mode release --rust-bin glint
 # APK with an engine built elsewhere (CI uses this)
 bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
 
-# version and publish through the pinned kit
+# version, readiness and publish through the pinned kit
 bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts
+bash scripts/android-kit.sh release-readiness.sh --app glint --apk dist/glint-0.3.6.apk \
+  --gradle-file android/app/build.gradle.kts --expected-target-sdk 35 \
+  --last-release-tag v0.3.5
 bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
 
 # script self-test (no Android tools needed; needs network for the first kit fetch)
