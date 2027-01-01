@@ -1138,11 +1138,14 @@ mod tests {
     #[test]
     fn tune_roundtrip_keeps_npu_share() {
         let m = temp_model("roundtrip");
+        // Tune::load clamps threads to the usable cores it finds on this host,
+        // so pick a value within that limit to test the round trip itself.
+        let threads = crate::cpu::topology().all.len().max(1).min(3);
         let t = Tune {
             direct: false,
             lanes: 4,
             chunk_mb: 4,
-            threads: 3,
+            threads,
             gpu_share: 0.0,
             npu_share: 0.35,
             budget_gb: Some(3.5),
@@ -1153,7 +1156,21 @@ mod tests {
         let got = Tune::load(&m).unwrap();
         assert_eq!(got.npu_share, 0.35);
         assert_eq!(got.gpu_share, 0.0);
-        assert_eq!(got.threads, 3);
+        assert_eq!(got.threads, threads);
+        std::fs::remove_dir_all(m.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn tune_load_clamps_threads_to_usable_cores() {
+        let m = temp_model("clamp-threads");
+        let cores = crate::cpu::topology().all.len().max(1);
+        let t = Tune {
+            threads: cores + 4,
+            ..Tune::default()
+        };
+        t.save(&m).unwrap();
+        let got = Tune::load(&m).unwrap();
+        assert_eq!(got.threads, cores);
         std::fs::remove_dir_all(m.parent().unwrap()).ok();
     }
 
