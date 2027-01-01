@@ -23,6 +23,8 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "aarch64-linux-android,aarch64-unknown-linux-musl" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: glint-android-release }
       - name: Tests
         run: cargo test --release -p glint-core -p glint
       - name: Engine for Android (bionic, so it can load the Adreno OpenCL driver)
@@ -57,6 +59,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: engine
@@ -65,7 +68,10 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: android-actions/setup-android@v4
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: "8.11.1" }
+        with:
+          gradle-version: "8.11.1"
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          gradle-home-cache-cleanup: true
       - name: Decode signing key
         env:
           GLINT_KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
@@ -96,6 +102,20 @@ jobs:
           expected=9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
           bash ../scripts/android-kit.sh apk-verify.sh --apk "$APK" \
             --expected-cert-sha256 "$expected" --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Release readiness check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts)"
+          apk="dist/glint-${version}.apk"
+          last_tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          args=(--app glint --apk "$apk" --gradle-file android/app/build.gradle.kts
+                --expected-target-sdk 35
+                --expected-cert-sha256 9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
+                --summary-file "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$last_tag" ]; then args+=(--last-release-tag "$last_tag"); else args+=(--first-release); fi
+          bash scripts/android-kit.sh release-readiness.sh "${args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: glint
