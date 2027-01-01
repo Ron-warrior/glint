@@ -32,12 +32,13 @@ is the latest release (v0.3.6). All releases are on the
   with saved history, share a chat as Markdown through the Android share sheet,
   thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
   foreground engine service. Releases up to v0.3.6 are published APKs.
-- Build scripts: `scripts/version.sh`, `scripts/apk-build.sh` and
-  `scripts/apk-publish.sh` are copied from
-  [`android-kit`](https://github.com/Ron-warrior/android-kit) (MIT licence, commit
-  `cc2c80c5ba6ee67f048df8c4b15224260c2354cb`). Local and CI APK builds call the same
-  scripts, take the version from `android/app/build.gradle.kts` and use the same
-  signing environment variables.
+- Build scripts: `scripts/android-kit.sh` fetches the shared
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) at the pinned commit
+  `30e07d3529932f73fcf9513293df6d32c514d463` (MIT licence); `scripts/apk-build.sh`
+  wraps the kit's build script and keeps only glint's QNN staging and API 29
+  defaults. Version, publish and signing-key decoding come from the kit. Local
+  and CI APK builds call the same scripts, take the version from
+  `android/app/build.gradle.kts` and use the same signing environment variables.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
   cross-compiles the engines (bionic for Android, static musl fallback); a second job
   on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its
@@ -226,9 +227,10 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
 - `crates/glint/src/` — `main.rs` (CLI) and `server.rs` (local HTTP server).
 - `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
   foreground service, model downloader, HTTP client, chat store.
-- `scripts/` — shared `android-kit` build scripts (`version.sh`, `apk-build.sh`,
-  `apk-publish.sh`) used by local builds and CI, plus `stage-qnn.sh` to bundle the
-  proprietary Qualcomm QNN HTP libraries when `QNN_SDK_ROOT` is set.
+- `scripts/` — `android-kit.sh` (pinned fetch wrapper for android-kit),
+  `apk-build.sh` (glint wrapper around the kit's build script), `stage-qnn.sh` to
+  bundle the proprietary Qualcomm QNN HTP libraries when `QNN_SDK_ROOT` is set,
+  and `selftest.sh`.
 - `docs/BENCHMARKS.md` — commands to measure speed on a Poco F6 and an empty results
   table. [docs/NPU.md](docs/NPU.md) — Hexagon NPU (QNN HTP) libraries, build steps,
   and the phone commands (`nputest`, `diag`, Speed test, CPU-vs-NPU check).
@@ -237,10 +239,12 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
   with the release key when the secrets are set, debug signing otherwise),
   `release.yml` (tests, engines and signed APK on a `v*` tag or manual dispatch, then
   creates/updates the GitHub release with `glint-<version>.apk` through
-  `scripts/apk-publish.sh` and notes from `.github/release-notes/<tag>.md`),
-  `publish.yml` (manual fallback that can sync a source tarball/tag and upload an APK
-  by URL with a SHA-256 check), and `.github/release-notes/` (release notes templates
-  with `@APK_SIZE@` and `@APK_SHA256@` placeholders filled by `release.yml`).
+  `scripts/android-kit.sh apk-publish.sh` and notes from
+  `.github/release-notes/<tag>.md`), `publish.yml` (manual fallback that can sync a
+  source tarball/tag and upload an APK by URL with a SHA-256 check), and
+  `.github/release-notes/` (release notes templates with `@APK_SIZE@` and
+  `@APK_SHA256@` placeholders filled by `release.yml`). Both workflows decode the
+  signing secret with android-kit's `keystore-from-env.sh`.
 
 ## Requirements and build
 
@@ -292,9 +296,11 @@ r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and
 8.11.1. **The repository has no Gradle wrapper**: install Gradle 8.11.1 yourself, or
 generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
 `./gradlew` when it exists and `gradle` otherwise). The shared
-[`android-kit`](https://github.com/Ron-warrior/android-kit) scripts in `scripts/` (MIT
-licence, commit `cc2c80c5ba6ee67f048df8c4b15224260c2354cb`) do the engine and APK
-steps; local builds and CI call the same scripts.
+[`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at pinned
+commit `30e07d3529932f73fcf9513293df6d32c514d463` (MIT licence) through
+`scripts/android-kit.sh`; its build script does the engine and APK steps, and
+`scripts/apk-build.sh` adds glint's API 29 default and QNN staging. Local builds
+and CI call the same scripts.
 
 ```sh
 rustup target add aarch64-linux-android aarch64-unknown-linux-musl
@@ -312,9 +318,9 @@ bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint --api 29
 bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 
 # The script copies the APK to dist/ with the version read from
-# android/app/build.gradle.kts, and prints its size and SHA-256.
-# scripts/version.sh name android/app/build.gradle.kts   -> versionName
-# scripts/version.sh code android/app/build.gradle.kts   -> versionCode
+# android/app/build.gradle.kts, and writes a .sha256 file next to it.
+# bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts -> versionName
+# bash scripts/android-kit.sh version.sh code android/app/build.gradle.kts -> versionCode
 
 # To package an engine binary that is already built (this is what CI does with
 # the engine from the 'engine' job), pass --engine instead of --rust-bin:
@@ -335,7 +341,7 @@ QNN_SDK_ROOT=/path/to/qairt bash scripts/apk-build.sh --app glint --mode release
 cargo build --release --target aarch64-unknown-linux-musl
 
 # Publish an APK to a GitHub release as glint-<version>.apk (needs gh):
-bash scripts/apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
+bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
 ```
 
 Signing environment variables for `scripts/apk-build.sh --mode release` (read by
@@ -367,12 +373,14 @@ They live only as GitHub Actions repository secrets on `Ron-warrior/glint`:
 `GLINT_KEYSTORE_BASE64` (base64 of the PKCS12 keystore), `GLINT_KEYSTORE_PASSWORD`,
 `GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD`.
 
-CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file on the runner outside the
-repository and passes `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`,
-`GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD` to `scripts/apk-build.sh` (and Gradle) as
-environment variables. `build.yml` and `release.yml` both build the APK with
-`scripts/apk-build.sh` and verify it with `apksigner verify --print-certs` before
-uploading it; `release.yml` refuses to publish when the signing secrets are missing.
+CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file outside the repository with
+android-kit's `keystore-from-env.sh` (through `scripts/android-kit.sh`) and exports
+`GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS` and
+`GLINT_KEY_PASSWORD` to `scripts/apk-build.sh` (and Gradle). `build.yml` and
+`release.yml` both build the APK with `scripts/apk-build.sh` and verify it with
+`apksigner verify --print-certs` before uploading it; `release.yml` refuses to
+publish when the signing secrets are missing. The decoded keystore is removed at
+the end of each job.
 When the variables are missing (local build, fork without secrets), the release build
 type falls back to debug signing. To sign a local release build, export the variables
 in the table above (`GLINT_KEY_ALIAS` is optional and defaults to `glint`), point
@@ -396,7 +404,7 @@ notes that the key changed. See [SECURITY.md](SECURITY.md).
 (or manual dispatch), verifies the signature, computes the APK size and SHA-256, fills
 them into `.github/release-notes/<tag>.md` if that file exists, creates the release
 (if it is missing) and publishes the APK as `glint-<version>.apk` through
-`scripts/apk-publish.sh`. `publish.yml` remains as a manual fallback that can sync a
+`scripts/android-kit.sh apk-publish.sh`. `publish.yml` remains as a manual fallback that can sync a
 source tarball and tag and upload a locally built APK by URL after checking its
 SHA-256.
 
@@ -485,8 +493,8 @@ numbers are measured on a phone.
 
 ## Licence and weights
 
-- **Code:** Apache-2.0 (see `LICENSE`). The scripts in `scripts/` come from
-  [`android-kit`](https://github.com/Ron-warrior/android-kit) and are MIT-licensed
+- **Code:** Apache-2.0 (see `LICENSE`). The build helpers fetched from
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) are MIT-licensed
   (see `scripts/LICENSE.android-kit`). Third-party Rust crates and AndroidX libraries
   keep their own licences (see `Cargo.lock` and `android/app/build.gradle.kts`).
 - **Model weights are not in this repository.** Both Hugging Face repositories

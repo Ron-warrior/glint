@@ -24,12 +24,12 @@ Android builds: CI (`.github/workflows/build.yml`) runs two jobs. `engine`
 (Ubuntu arm64) runs the tests, cross-compiles the engine for `arm64-v8a`
 (bionic, so it can load the vendor OpenCL driver) and builds the static musl
 fallback; `apk` (Ubuntu x86_64) builds the APK with `scripts/apk-build.sh` (the
-shared android-kit script, with the engine from the `engine` job) and checks it
+pinned android-kit wrapper, with the engine from the `engine` job) and checks it
 with `apksigner`. When the repository signing secrets are available it signs the
 release APK; without them Gradle falls back to debug signing, so forks and local
 builds work without any key. `.github/workflows/release.yml` repeats the tests,
 engine builds and signed APK on a `v*` tag (or manual dispatch), checks the
-signature and publishes `glint-<version>.apk` with `scripts/apk-publish.sh` and
+signature and publishes `glint-<version>.apk` with `scripts/android-kit.sh apk-publish.sh` and
 notes from `.github/release-notes/<tag>.md` when that file exists (v0.3.5 and
 earlier used `glint-<version>-release.apk`). A local APK build needs Android SDK
 platform 35, JDK 17, NDK r27c and Gradle 8.11.1:
@@ -40,7 +40,7 @@ bash scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29
 ```
 
 The version comes from `android/app/build.gradle.kts`
-(`scripts/version.sh name android/app/build.gradle.kts`); see `README.md` for the
+(`bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts`); see `README.md` for the
 options and environment variables. The repository has no Gradle wrapper: install
 Gradle 8.11.1 yourself, or generate and commit a wrapper with
 `gradle wrapper --gradle-version 8.11.1` (the script uses `./gradlew` when it
