@@ -57,30 +57,24 @@ jobs:
         with: { gradle-version: "8.11.1" }
       - name: Decode signing key
         env:
-          KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.GLINT_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.GLINT_KEY_PASSWORD }}
+          GLINT_KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
+          GLINT_KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
+          GLINT_KEY_ALIAS: ${{ secrets.GLINT_KEY_ALIAS }}
+          GLINT_KEY_PASSWORD: ${{ secrets.GLINT_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+          if [ -z "${GLINT_KEYSTORE_BASE64:-}" ]; then
             echo "::notice::Signing secrets are not set; the release APK falls back to debug signing."
             exit 0
           fi
-          if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+          if [ -z "${GLINT_KEYSTORE_PASSWORD:-}" ] || [ -z "${GLINT_KEY_ALIAS:-}" ] || [ -z "${GLINT_KEY_PASSWORD:-}" ]; then
             echo "::error::GLINT_KEYSTORE_BASE64 is set but GLINT_KEYSTORE_PASSWORD, GLINT_KEY_ALIAS or GLINT_KEY_PASSWORD is empty."
             exit 1
           fi
-          umask 077
-          KEYSTORE_FILE="$RUNNER_TEMP/glint-release.p12"
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
-          chmod 600 "$KEYSTORE_FILE"
-          {
-            echo "GLINT_KEYSTORE_FILE=$KEYSTORE_FILE"
-            echo "GLINT_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
-            echo "GLINT_KEY_ALIAS=$KEY_ALIAS"
-            echo "GLINT_KEY_PASSWORD=$KEY_PASSWORD"
-          } >> "$GITHUB_ENV"
+          bash scripts/android-kit.sh keystore-from-env.sh --prefix GLINT \
+            --out "$RUNNER_TEMP/glint-keystore" \
+            --env-file "$RUNNER_TEMP/glint-keystore.env" --format github
+          cat "$RUNNER_TEMP/glint-keystore.env" >> "$GITHUB_ENV"
       - name: APK
         run: bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
       - name: Check APK signature
@@ -118,3 +112,7 @@ jobs:
             dist/glint-*.apk
             dist/glint-android
             dist/glint-musl
+
+      - name: Remove the decoded keystore
+        if: ${{ always() }}
+        run: rm -rf "$RUNNER_TEMP/glint-keystore" "$RUNNER_TEMP/glint-keystore.env"
