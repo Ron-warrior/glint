@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "ai-wire"
 version = "0.1.0"
-source = "git+https://github.com/Ron-warrior/ai-wire?rev=4d8f37915b0ac49fda35d9cd6c04b77a65715878#4d8f37915b0ac49fda35d9cd6c04b77a65715878"
+source = "git+https://github.com/Ron-warrior/ai-wire?rev=2960791b7f8da130da799635759b468865945fee#2960791b7f8da130da799635759b468865945fee"
 dependencies = [
  "serde_json",
 ]
