@@ -1,0 +1,36 @@
+name: Kit check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Print kit pins
+        run: bash scripts/kit-pin.sh
+      - name: Fetch and test pinned ai-wire
+        run: |
+          set -euo pipefail
+          rev=$(bash scripts/kit-pin.sh ai-wire)
+          echo "ai-wire pinned commit: $rev"
+          kit=$(mktemp -d)
+          trap 'rm -rf "$kit"' EXIT
+          git init -q "$kit"
+          git -C "$kit" remote add origin https://github.com/Ron-warrior/ai-wire.git
+          git -C "$kit" fetch -q --depth 1 origin "$rev"
+          git -C "$kit" checkout -q --detach FETCH_HEAD
+          got=$(git -C "$kit" rev-parse HEAD)
+          echo "ai-wire fetched commit: $got"
+          if [ "$got" != "$rev" ]; then
+            echo "ai-wire pin mismatch: expected $rev, got $got" >&2
+            exit 1
+          fi
+          cargo test --locked --manifest-path "$kit/Cargo.toml"
