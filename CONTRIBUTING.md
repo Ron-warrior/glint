@@ -23,15 +23,17 @@ which reference command you ran (`tools/reference.py`) and the measured error.
 Android builds: CI (`.github/workflows/build.yml`) runs two jobs. `engine`
 (Ubuntu arm64) runs the tests, cross-compiles the engine for `arm64-v8a`
 (bionic, so it can load the vendor OpenCL driver) and builds the static musl
-fallback; `apk` (Ubuntu x86_64) builds the APK with `scripts/apk-build.sh` (the
-pinned android-kit wrapper, with the engine from the `engine` job) and checks it
-with `apksigner`. When the repository signing secrets are available it signs the
-release APK; without them Gradle falls back to debug signing, so forks and local
-builds work without any key. `.github/workflows/release.yml` repeats the tests,
+fallback; `apk` calls the pinned android-kit reusable workflow
+(`android-release.yml`), which builds the APK with the kit's `apk-build.sh`
+using the engine from the `engine` job, checks it with `apksigner`, and runs the
+kit's release readiness check. CI requires the `GLINT_KEYSTORE_*` repository
+secrets and fails if they are missing; local builds without them get a
+debug-signed release APK. `.github/workflows/release.yml` repeats the tests,
 engine builds and signed APK on a `v*` tag (or manual dispatch), checks the
-signature and publishes `glint-<version>.apk` with `scripts/android-kit.sh apk-publish.sh` and
-notes from `.github/release-notes/<tag>.md` when that file exists (v0.3.5 and
-earlier used `glint-<version>-release.apk`). A local APK build needs Android SDK
+signature, updates or creates the release, and publishes `glint-<version>.apk`
+with `scripts/android-kit.sh apk-publish.sh` and notes from
+`.github/release-notes/<tag>.md` when that file exists (v0.3.5 and earlier used
+`glint-<version>-release.apk`). A local APK build needs Android SDK
 platform 35, JDK 17, NDK r27c and Gradle 8.11.1:
 
 ```sh
@@ -51,7 +53,7 @@ Release signing (maintainers only): export `GLINT_KEYSTORE_FILE` (path to a
 PKCS12 keystore outside the repository), `GLINT_KEYSTORE_PASSWORD`,
 `GLINT_KEY_ALIAS` (optional, default `glint`) and `GLINT_KEY_PASSWORD` before
 `scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29`.
-Without them the release build type uses the debug key. The release keystore and its passwords live only in
+For local builds without them, the release build type uses the debug key. The release keystore and its passwords live only in
 GitHub Actions secrets (see `SECURITY.md`); never put them in the repository, logs
 or scripts.
 

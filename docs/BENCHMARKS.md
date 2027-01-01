@@ -208,8 +208,9 @@ present, ambient temperature, memory state, errors).
   the Poco F6 (or any other phone) is recorded in this repository.
 - No NPU result is recorded in this repository: no NPU speed or share gain, no
   `glint nputest` output, and no CPU-vs-NPU max relative error against the `3e-3`
-  threshold. The NPU path is in `main` after v0.3.6 and has not been run on a
-  phone here. [NPU.md](NPU.md) gives the commands.
+  threshold. The NPU path is in `main` and may be in the rebuilt v0.3.6 APK
+  (which is built from `main`), but it has no bundled QNN runtime libraries and
+  has not been run on a phone here. [NPU.md](NPU.md) gives the commands.
 - No quality or accuracy score of the quantized model is recorded here.
 - The commands above were not run on a Poco F6 as part of writing this file;
   only the JSON code path, the CLI flags and the unit tests were checked on a

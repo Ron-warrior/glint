@@ -350,8 +350,9 @@ QNN_SDK_ROOT=/path/to/qairt bash scripts/apk-build.sh --app glint --mode release
 # Optional static musl engine for Termux / adb shell:
 cargo build --release --target aarch64-unknown-linux-musl
 
-# Publish an APK to a GitHub release as glint-<version>.apk (needs gh):
-bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
+# Publish an APK to a GitHub release as glint-<version>.apk (needs gh).
+# Omit --update-existing for a new release; it replaces an existing asset/notes.
+bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk --update-existing
 ```
 
 Signing environment variables for `scripts/apk-build.sh --mode release` (read by

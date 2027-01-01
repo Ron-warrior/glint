@@ -37,10 +37,11 @@ the repository, and exports the four values as environment variables
 (`GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS`,
 `GLINT_KEY_PASSWORD`) for `scripts/apk-build.sh` and Gradle. It verifies the APK
 with `apksigner verify --print-certs` before uploading it. The keystore is never
-put in the repository, workflow artifacts or release assets. When these variables
-are missing, the Gradle release build type falls back to debug signing so local
-builds and forks still work; those APKs are not release builds. To sign a local
-release build, export the same variables (`GLINT_KEY_ALIAS` is optional and
+put in the repository, workflow artifacts or release assets. CI uses
+`signing: required`: when these secrets are missing, the APK job fails instead
+of producing a debug-signed build. Local builds without the variables fall back
+to debug signing; those APKs are not release builds. To sign a local release
+build, export the same variables (`GLINT_KEY_ALIAS` is optional and
 defaults to `glint`) and run
 `scripts/apk-build.sh --app glint --mode release --rust-bin glint --api 29`
 (or pass `--engine <path>` with a prebuilt bionic engine).
