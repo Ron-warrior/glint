@@ -13,7 +13,7 @@ echo "syntax ok"
 KIT=$(bash "$ROOT/android-kit.sh" dir)
 [ -f "$KIT/bin/version.sh" ]
 if [ -z "${ANDROID_KIT_DIR:-}" ]; then
-    [ "$(git -C "$KIT" rev-parse HEAD)" = "30e07d3529932f73fcf9513293df6d32c514d463" ]
+    [ "$(git -C "$KIT" rev-parse HEAD)" = "49f73ba2f3302371f8f32758f92091394965f80a" ]
 fi
 echo "android-kit pin ok"
 

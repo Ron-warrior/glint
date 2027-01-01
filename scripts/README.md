@@ -2,7 +2,7 @@
 
 Small glint wrappers around the shared
 [`Ron-warrior/android-kit`](https://github.com/Ron-warrior/android-kit) at the
-pinned commit `30e07d3529932f73fcf9513293df6d32c514d463` (MIT, see
+pinned commit `49f73ba2f3302371f8f32758f92091394965f80a` (MIT, see
 `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
 
 | File | Purpose |

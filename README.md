@@ -34,7 +34,7 @@ is the latest release (v0.3.6). All releases are on the
   foreground engine service. Releases up to v0.3.6 are published APKs.
 - Build scripts: `scripts/android-kit.sh` fetches the shared
   [`android-kit`](https://github.com/Ron-warrior/android-kit) at the pinned commit
-  `30e07d3529932f73fcf9513293df6d32c514d463` (MIT licence); `scripts/apk-build.sh`
+  `49f73ba2f3302371f8f32758f92091394965f80a` (MIT licence); `scripts/apk-build.sh`
   wraps the kit's build script and keeps only glint's QNN staging and API 29
   defaults. Version, publish and signing-key decoding come from the kit. Local
   and CI APK builds call the same scripts, take the version from
@@ -297,7 +297,7 @@ r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and
 generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
 `./gradlew` when it exists and `gradle` otherwise). The shared
 [`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at pinned
-commit `30e07d3529932f73fcf9513293df6d32c514d463` (MIT licence) through
+commit `49f73ba2f3302371f8f32758f92091394965f80a` (MIT licence) through
 `scripts/android-kit.sh`; its build script does the engine and APK steps, and
 `scripts/apk-build.sh` adds glint's API 29 default and QNN staging. Local builds
 and CI call the same scripts.
