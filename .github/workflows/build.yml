@@ -45,80 +45,29 @@ jobs:
           path: stage/
   apk:
     needs: engine
-    runs-on: ubuntu-24.04            # AGP downloads an x86_64 aapt2; Google ships no arm64 build
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine
-          path: dist
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: 17 }
-      - uses: android-actions/setup-android@v4
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
-          gradle-home-cache-cleanup: true
-      - name: Decode signing key
-        env:
-          GLINT_KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
-          GLINT_KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
-          GLINT_KEY_ALIAS: ${{ secrets.GLINT_KEY_ALIAS }}
-          GLINT_KEY_PASSWORD: ${{ secrets.GLINT_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GLINT_KEYSTORE_BASE64:-}" ]; then
-            echo "::notice::Signing secrets are not set; the release APK falls back to debug signing."
-            exit 0
-          fi
-          if [ -z "${GLINT_KEYSTORE_PASSWORD:-}" ] || [ -z "${GLINT_KEY_ALIAS:-}" ] || [ -z "${GLINT_KEY_PASSWORD:-}" ]; then
-            echo "::error::GLINT_KEYSTORE_BASE64 is set but GLINT_KEYSTORE_PASSWORD, GLINT_KEY_ALIAS or GLINT_KEY_PASSWORD is empty."
-            exit 1
-          fi
-          bash scripts/android-kit.sh keystore-from-env.sh --prefix GLINT \
-            --out "$RUNNER_TEMP/glint-keystore" \
-            --env-file "$RUNNER_TEMP/glint-keystore.env" --format github
-          cat "$RUNNER_TEMP/glint-keystore.env" >> "$GITHUB_ENV"
-      - name: APK
-        run: bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
-      - name: Check APK signature
-        working-directory: android
-        run: |
-          set -euo pipefail
-          APK=app/build/outputs/apk/release/app-release.apk
-          expected=9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
-          args=(--apk "$APK" --summary-file "$GITHUB_STEP_SUMMARY")
-          if [ -n "${GLINT_KEYSTORE_FILE:-}" ]; then
-            args+=(--expected-cert-sha256 "$expected")
-          fi
-          bash ../scripts/android-kit.sh apk-verify.sh "${args[@]}"
-      - name: Release readiness check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="$(bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts)"
-          apk="dist/glint-${version}.apk"
-          last_tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty')"
-          args=(--app glint --apk "$apk" --gradle-file android/app/build.gradle.kts
-                --expected-target-sdk 35 --allow-rebuild-current
-                --summary-file "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT")
-          if [ -n "${GLINT_KEYSTORE_FILE:-}" ]; then
-            args+=(--expected-cert-sha256 9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33)
-          fi
-          if [ -n "$last_tag" ]; then args+=(--last-release-tag "$last_tag"); else args+=(--first-release); fi
-          bash scripts/android-kit.sh release-readiness.sh "${args[@]}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: glint
-          if-no-files-found: error
-          path: |
-            dist/glint-*.apk
-            dist/glint-android
-            dist/glint-musl
-
-      - name: Remove the decoded keystore
-        if: ${{ always() }}
-        run: rm -rf "$RUNNER_TEMP/glint-keystore" "$RUNNER_TEMP/glint-keystore.env"
+    uses: Ron-warrior/android-kit/.github/workflows/android-release.yml@21bb9b7bbc22fde984e85f4a86c54d960ffb32e2
+    with:
+      app: glint
+      mode: release
+      gradle-dir: android
+      engine-artifact: engine
+      engine-artifact-path: glint-android
+      engine-name: glint
+      api: 29
+      platform: "35"
+      build-tools: 35.0.0
+      target-sdk: "35"
+      min-target-sdk: "29"
+      gradle-version: "8.11.1"
+      keystore-prefix: GLINT
+      signing: required
+      expected-cert-sha256: 9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
+      allow-rebuild-current: true
+      publish: false
+      out: dist
+      kit-ref: "21bb9b7bbc22fde984e85f4a86c54d960ffb32e2"
+    secrets:
+      KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.GLINT_KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.GLINT_KEY_PASSWORD }}

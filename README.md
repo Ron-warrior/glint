@@ -21,7 +21,8 @@ is the latest release (v0.3.6). All releases are on the
   layer streaming with an in-RAM residency plan, KV cache with session save/load,
   DFlash-2 speculative decoding plus an n-gram fallback, OpenCL GPU offload, and
   optional Hexagon NPU (QNN HTP) offload code for the Poco F6's v73 NPU (in `main`
-  after v0.3.6; not yet run on a phone, see [docs/NPU.md](docs/NPU.md)).
+  after the original v0.3.6 build; it may be in the rebuilt v0.3.6 APK but has not
+  yet been run on a phone, see [docs/NPU.md](docs/NPU.md)).
 - `glint` CLI and local OpenAI-compatible HTTP server: `convert`, `chat`, `serve`,
   `bench`, `plan`, `fetchplan`, `tune`, `diag`, `gputest`, `nputest`, `kbench`, `tokenize`,
   `logits`. Unit tests cover `glint-core` and the server (`cargo test --release
@@ -34,23 +35,30 @@ is the latest release (v0.3.6). All releases are on the
   foreground engine service. Releases up to v0.3.6 are published APKs.
 - Build scripts: `scripts/android-kit.sh` fetches the shared
   [`android-kit`](https://github.com/Ron-warrior/android-kit) at the pinned commit
-  `f979299909a5bfa73f4440910aeff7172e909261` (MIT licence); `scripts/apk-build.sh`
+  `21bb9b7bbc22fde984e85f4a86c54d960ffb32e2` (MIT licence); `scripts/apk-build.sh`
   wraps the kit's build script and keeps only glint's QNN staging and API 29
   defaults. Version, publish and signing-key decoding come from the kit. Local
-  and CI APK builds call the same scripts, take the version from
-  `android/app/build.gradle.kts` and use the same signing environment variables.
+  APK builds call the same kit scripts and take the version from
+  `android/app/build.gradle.kts`; CI calls android-kit's reusable
+  `android-release.yml` workflow at the same pinned commit, which runs the kit's
+  build script, decodes the signing key and verifies the APK and release
+  readiness. Local and CI builds use the same signing environment variables.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
-  cross-compiles the engines (bionic for Android, static musl fallback); a second job
-  on Ubuntu x86_64 builds the APK with the engine in `jniLibs` and verifies its
-  signature. The APK is signed with the release key when the signing secrets are
-  present and falls back to debug signing otherwise. `release.yml` repeats the build
-  on a `v*` tag (or manual dispatch) and publishes the signed APK with the release.
+  cross-compiles the engines (bionic for Android, static musl fallback); the second
+  job calls android-kit's reusable workflow on Ubuntu x86_64 to build the APK with
+  the engine from the `engine` artifact, verify its signature and check release
+  readiness. CI requires the release signing secrets (`signing: required`).
+  `release.yml` repeats the build on a `v*` tag (or manual dispatch) and a publish
+  job replaces the signed APK on the GitHub release and refreshes its title and
+  notes from `.github/release-notes/<tag>.md`.
 
 **Not done, or limited**
 
-- The vision encoder is not implemented and not run. The NPU code is in `main`
-  after v0.3.6 and is not in the v0.3.6 APK or any release. The Hexagon NPU path
-  needs the proprietary Qualcomm QNN HTP runtime libraries, which are not in this
+- The vision encoder is not implemented and not run. The rebuilt v0.3.6 APK is
+  built from `main` and may include the Rust NPU code, but it has no bundled
+  Qualcomm QNN HTP runtime libraries, and the NPU path is still unvalidated. The
+  Hexagon NPU path needs the proprietary Qualcomm QNN HTP runtime libraries,
+  which are not in this
   repository: build the APK with `QNN_SDK_ROOT=...` (`scripts/stage-qnn.sh`) or
   point `GLINT_QNN_LIB` at `libQnnHtp.so`. Without them `glint diag` reports the
   NPU as unavailable and the engine stays on CPU/GPU. The NPU path has not run on
@@ -235,16 +243,16 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
   table. [docs/NPU.md](docs/NPU.md) — Hexagon NPU (QNN HTP) libraries, build steps,
   and the phone commands (`nputest`, `diag`, Speed test, CPU-vs-NPU check).
 - `tools/reference.py` — independent NumPy reference for the text forward pass.
-- `.github/workflows/` — `build.yml` (engines + APK via `scripts/apk-build.sh`; signs
-  with the release key when the secrets are set, debug signing otherwise),
-  `release.yml` (tests, engines and signed APK on a `v*` tag or manual dispatch, then
-  creates/updates the GitHub release with `glint-<version>.apk` through
-  `scripts/android-kit.sh apk-publish.sh` and notes from
-  `.github/release-notes/<tag>.md`), `publish.yml` (manual fallback that can sync a
-  source tarball/tag and upload an APK by URL with a SHA-256 check), and
-  `.github/release-notes/` (release notes templates with `@APK_SIZE@` and
-  `@APK_SHA256@` placeholders filled by `release.yml`). Both workflows decode the
-  signing secret with android-kit's `keystore-from-env.sh`.
+- `.github/workflows/` — `build.yml` (engines + APK via android-kit's reusable
+  `android-release.yml` workflow; signs with the release key from repository
+  secrets), `release.yml` (tests, engines and signed APK via the reusable workflow
+  on a `v*` tag or manual dispatch, then a publish job creates or updates the GitHub
+  release with `glint-<version>.apk` through `scripts/android-kit.sh apk-publish.sh`
+  and notes from `.github/release-notes/<tag>.md`), `publish.yml` (manual fallback
+  that can sync a source tarball/tag and upload an APK by URL with a SHA-256 check),
+  and `.github/release-notes/` (release notes templates with `@APK_SIZE@` and
+  `@APK_SHA256@` placeholders filled by `release.yml`). The reusable workflow decodes
+  the signing secret with android-kit's `keystore-from-env.sh`.
 
 ## Requirements and build
 
@@ -297,10 +305,12 @@ r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and
 generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
 `./gradlew` when it exists and `gradle` otherwise). The shared
 [`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at pinned
-commit `f979299909a5bfa73f4440910aeff7172e909261` (MIT licence) through
+commit `21bb9b7bbc22fde984e85f4a86c54d960ffb32e2` (MIT licence) through
 `scripts/android-kit.sh`; its build script does the engine and APK steps, and
 `scripts/apk-build.sh` adds glint's API 29 default and QNN staging. Local builds
-and CI call the same scripts.
+use those wrappers; CI calls android-kit's reusable `android-release.yml`
+workflow at the same pin (with Gradle 8.11.1), which runs the kit's build
+script with glint's API 29 default and engine name.
 
 ```sh
 rustup target add aarch64-linux-android aarch64-unknown-linux-musl
@@ -355,10 +365,12 @@ Signing environment variables for `scripts/apk-build.sh --mode release` (read by
 | `GLINT_KEY_PASSWORD` | Key password (required) |
 
 CI does the same in two jobs: `engine` on `ubuntu-24.04-arm` (tests, bionic engine,
-musl engine) and `apk` on `ubuntu-24.04` (x86_64, because AGP needs a host `aapt2`;
-it runs `scripts/apk-build.sh --app glint --mode release --engine dist/glint-android`).
-It uploads artifact `engine` (`glint-android`, `glint-musl`) and artifact `glint`
-(the APK plus both engines).
+musl engine) uploads artifact `engine` (`glint-android`, `glint-musl`), and the `apk`
+job calls android-kit's reusable `android-release.yml` workflow on `ubuntu-latest`
+(x86_64, because AGP needs a host `aapt2`; it runs the kit's `apk-build.sh` with
+`--engine` from the artifact, API 29 and engine name `glint`). The reusable workflow
+uploads artifact `glint-apk` (the APK and its `.sha256`), and `release.yml`'s publish
+job attaches the APK to the release.
 
 ### Signing
 
@@ -373,14 +385,16 @@ They live only as GitHub Actions repository secrets on `Ron-warrior/glint`:
 `GLINT_KEYSTORE_BASE64` (base64 of the PKCS12 keystore), `GLINT_KEYSTORE_PASSWORD`,
 `GLINT_KEY_ALIAS` and `GLINT_KEY_PASSWORD`.
 
-CI decodes `GLINT_KEYSTORE_BASE64` to a temporary file outside the repository with
+CI calls android-kit's reusable `android-release.yml` workflow, which decodes
+`GLINT_KEYSTORE_BASE64` to a temporary file outside the repository with
 android-kit's `keystore-from-env.sh` (through `scripts/android-kit.sh`) and exports
 `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS` and
-`GLINT_KEY_PASSWORD` to `scripts/apk-build.sh` (and Gradle). `build.yml` and
-`release.yml` both build the APK with `scripts/apk-build.sh` and verify it with
-`apksigner verify --print-certs` before uploading it; `release.yml` refuses to
-publish when the signing secrets are missing. The decoded keystore is removed at
-the end of each job.
+`GLINT_KEY_PASSWORD` to the kit's `apk-build.sh` (and Gradle). The workflow builds
+the release APK and verifies its signature and expected signer certificate with
+`apksigner verify --print-certs` / `apk-verify.sh` before uploading it. Both
+`build.yml` and `release.yml` set `signing: required`, so a run fails if the
+signing secrets are missing. The decoded keystore is removed at the end of the
+job.
 When the variables are missing (local build, fork without secrets), the release build
 type falls back to debug signing. To sign a local release build, export the variables
 in the table above (`GLINT_KEY_ALIAS` is optional and defaults to `glint`), point
@@ -401,10 +415,11 @@ outside the repo, update the four secrets, bump the version, and state in the re
 notes that the key changed. See [SECURITY.md](SECURITY.md).
 
 `release.yml` builds the tests, both engines and the signed APK on a `v*` tag push
-(or manual dispatch), verifies the signature, computes the APK size and SHA-256, fills
-them into `.github/release-notes/<tag>.md` if that file exists, creates the release
-(if it is missing) and publishes the APK as `glint-<version>.apk` through
-`scripts/android-kit.sh apk-publish.sh`. `publish.yml` remains as a manual fallback that can sync a
+(or manual dispatch, which builds the dispatched ref and publishes to the `tag`
+input), verifies the signature, computes the APK size and SHA-256, fills them into
+`.github/release-notes/<tag>.md` if that file exists, creates the release if it is
+missing (or updates its title and notes when it already exists) and publishes the
+APK as `glint-<version>.apk` through `scripts/android-kit.sh apk-publish.sh`. `publish.yml` remains as a manual fallback that can sync a
 source tarball and tag and upload a locally built APK by URL after checking its
 SHA-256.
 
@@ -482,7 +497,8 @@ numbers are measured on a phone.
   Snapdragon kernels, GPU tuning, thermal throttling, battery use and HyperOS
   behaviour on other phones or versions are untested.
 - **Vision and NPU:** image/video input is not supported. The Hexagon NPU path is
-  in `main` after v0.3.6 but has not been run on a phone in this repository. Its
+  in `main` (and may be in the rebuilt v0.3.6 APK, which is built from `main`) but
+  has not been run on a phone in this repository. Its
   speed, full-model accuracy, thermal behaviour and the real CPU-vs-NPU error
   against the `3e-3` threshold are not measured; numbers stay out of the table
   until measured. See [docs/NPU.md](docs/NPU.md).

@@ -2,8 +2,12 @@
 
 Small glint wrappers around the shared
 [`Ron-warrior/android-kit`](https://github.com/Ron-warrior/android-kit) at the
-pinned commit `f979299909a5bfa73f4440910aeff7172e909261` (MIT, see
+pinned commit `21bb9b7bbc22fde984e85f4a86c54d960ffb32e2` (MIT, see
 `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
+
+CI APK jobs call android-kit's reusable workflow (`android-release.yml`) at
+the same pin. Local builds use these wrappers; the reusable workflow runs the
+kit's `apk-build.sh`, signing-key decode and readiness checks directly.
 
 | File | Purpose |
 | --- | --- |
@@ -34,8 +38,9 @@ bash scripts/apk-build.sh --app glint --mode release --engine dist/glint-android
 bash scripts/android-kit.sh version.sh name android/app/build.gradle.kts
 bash scripts/android-kit.sh release-readiness.sh --app glint --apk dist/glint-0.3.6.apk \
   --gradle-file android/app/build.gradle.kts --expected-target-sdk 35 \
-  --last-release-tag v0.3.5
-bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk
+  --last-release-tag v0.3.6 --allow-rebuild-current
+bash scripts/android-kit.sh apk-publish.sh --app glint --version 0.3.6 --tag v0.3.6 --file dist/glint-0.3.6.apk \
+  --notes-file /tmp/notes.md --update-existing
 
 # script self-test (no Android tools needed; needs network for the first kit fetch)
 bash scripts/selftest.sh

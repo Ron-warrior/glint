@@ -6,8 +6,9 @@ also called QAIRT) loaded at runtime with `dlopen`. The CPU and Adreno GPU paths
 stay as they are, and the engine stays on CPU/GPU when the QNN libraries are
 missing or when the NPU check fails.
 
-**Status: implemented in `main` after v0.3.6, not part of any release APK yet,
-and not yet run on a phone in this repository.** All checks here ran on a
+**Status: implemented in `main` (and may be in the rebuilt v0.3.6 APK, which is
+built from `main`, but with no bundled QNN runtime libraries), and not yet run on
+a phone in this repository.** All checks here ran on a
 CPU-only Linux runner without the QNN SDK and without a Hexagon NPU. No speed,
 accuracy or tokens/s number for the NPU is measured or claimed. The `3e-3`
 error limit is a design limit (HTP matrix outputs are fp16), not a measured
