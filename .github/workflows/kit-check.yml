@@ -12,5 +12,5 @@ jobs:
   kit-check:
     uses: Ron-warrior/ai-wire/.github/workflows/kit-check.yml@v0.1.0
     with:
-      kit_commit: 141c38852b93b889bc59ee9be17525d0718ef08a
+      kit_commit: 190eea5e7a5cc98ebd738ec4fe0a20cdc46a9e28
       adopter_repo: Ron-warrior/glint
