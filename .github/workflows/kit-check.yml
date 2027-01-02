@@ -12,5 +12,5 @@ jobs:
   kit-check:
     uses: Ron-warrior/android-kit/.github/workflows/kit-check.yml@v0.1.0
     with:
-      kit_commit: 511faeb67a4b0f30d563d162653c9062029d504f
+      kit_commit: d06b449f226b9bdf399850695674f10378fd8f85
       adopter_repo: Ron-warrior/glint

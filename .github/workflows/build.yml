@@ -51,7 +51,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Ron-warrior/android-kit/.github/workflows/android-release.yml@511faeb67a4b0f30d563d162653c9062029d504f
+    uses: Ron-warrior/android-kit/.github/workflows/android-release.yml@d06b449f226b9bdf399850695674f10378fd8f85
     with:
       app: glint
       mode: release
@@ -72,7 +72,7 @@ jobs:
       allow-rebuild-current: true
       publish: true
       out: dist
-      kit-ref: "511faeb67a4b0f30d563d162653c9062029d504f"
+      kit-ref: "d06b449f226b9bdf399850695674f10378fd8f85"
     secrets:
       KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}

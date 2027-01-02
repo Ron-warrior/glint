@@ -11,7 +11,7 @@
 # during kit development or tests).
 set -euo pipefail
 
-REF=511faeb67a4b0f30d563d162653c9062029d504f
+REF=d06b449f226b9bdf399850695674f10378fd8f85
 REPO=https://github.com/Ron-warrior/android-kit.git
 
 usage() {
