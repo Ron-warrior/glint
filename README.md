@@ -394,7 +394,7 @@ android-kit's `keystore-from-env.sh` (through `scripts/android-kit.sh`) and expo
 `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS` and
 `GLINT_KEY_PASSWORD` to the kit's `apk-build.sh` (and Gradle). The workflow builds
 the release APK and verifies its signature and expected signer certificate with
-`apktiv` verify` / `apk-verify.sh` before uploading it. Both
+`apksigner verify --print-certs` / `apk-verify.sh` before uploading it. Both
 `build.yml` and `release.yml` set `signing: required`, so a run fails if the
 signing secrets are missing. The decoded keystore is removed at the end of the
 job.
