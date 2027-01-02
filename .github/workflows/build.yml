@@ -1,10 +1,13 @@
 name: build
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   engine:
     runs-on: ubuntu-24.04-arm        # native arm64 runner
@@ -45,7 +48,10 @@ jobs:
           path: stage/
   apk:
     needs: engine
-    uses: Ron-warrior/android-kit/.github/workflows/android-release.yml@21bb9b7bbc22fde984e85f4a86c54d960ffb32e2
+    permissions:
+      contents: write
+      actions: read
+    uses: Ron-warrior/android-kit/.github/workflows/android-release.yml@48a7ac966530d637fc9a499d340652f1859ab2d2
     with:
       app: glint
       mode: release
@@ -62,10 +68,11 @@ jobs:
       keystore-prefix: GLINT
       signing: required
       expected-cert-sha256: 9a06302f720baa40f7a7f554b9d11690178bc9182b1b56f92e1954a1918f3a33
+      auto-version: true
       allow-rebuild-current: true
-      publish: false
+      publish: true
       out: dist
-      kit-ref: "21bb9b7bbc22fde984e85f4a86c54d960ffb32e2"
+      kit-ref: "48a7ac966530d637fc9a499d340652f1859ab2d2"
     secrets:
       KEYSTORE_BASE64: ${{ secrets.GLINT_KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.GLINT_KEYSTORE_PASSWORD }}
