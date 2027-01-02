@@ -68,8 +68,9 @@ If the key is compromised, lost or must be replaced:
    with `keytool`), with a long validity and a strong random password.
 2. Update all four GitHub Actions secrets (`GLINT_KEYSTORE_BASE64`,
    `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS`, `GLINT_KEY_PASSWORD`).
-3. Bump `versionName` and `versionCode` in `android/app/build.gradle.kts`, push
-   a new tag, and let `release.yml` build and sign the APK.
+3. Commit and push to `main` (bump the base `versionName`/`versionCode` in
+   `android/app/build.gradle.kts` if appropriate); `.github/workflows/build.yml`
+   stamps a new per-run version, builds and signs the APK, and publishes it.
 4. Say in the release notes that the signing key changed, so users must
    uninstall the old app before installing the new build.
 5. Delete the old secrets from the repository and the old keystore from

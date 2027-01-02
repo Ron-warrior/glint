@@ -20,21 +20,20 @@ cargo build --release --workspace
 `cargo test` must pass. If you change a kernel or the forward pass, also state
 which reference command you ran (`tools/reference.py`) and the measured error.
 
-Android builds: CI (`.github/workflows/build.yml`) runs two jobs. `engine`
-(Ubuntu arm64) runs the tests, cross-compiles the engine for `arm64-v8a`
-(bionic, so it can load the vendor OpenCL driver) and builds the static musl
-fallback; `apk` calls the pinned android-kit reusable workflow
-(`android-release.yml`), which builds the APK with the kit's `apk-build.sh`
-using the engine from the `engine` job, checks it with `apksigner`, and runs the
-kit's release readiness check. CI requires the `GLINT_KEYSTORE_*` repository
-secrets and fails if they are missing; local builds without them get a
-debug-signed release APK. `.github/workflows/release.yml` repeats the tests,
-engine builds and signed APK on a `v*` tag (or manual dispatch), checks the
-signature, updates or creates the release, and publishes `glint-<version>.apk`
-with `scripts/android-kit.sh apk-publish.sh` and notes from
-`.github/release-notes/<tag>.md` when that file exists (v0.3.5 and earlier used
-`glint-<version>-release.apk`). A local APK build needs Android SDK
-platform 35, JDK 17, NDK r27c and Gradle 8.11.1:
+Android builds: CI (`.github/workflows/build.yml`) runs two jobs on every push
+to `main` and on manual dispatch. `engine` (Ubuntu arm64) runs the tests,
+cross-compiles the engine for `arm64-v8a` (bionic, so it can load the vendor
+OpenCL driver) and builds the static musl fallback; `apk` calls the pinned
+android-kit reusable workflow (`android-release.yml`), which stamps a unique
+`<versionName>.<run number>` and versionCode, builds the APK with the kit's
+`apk-build.sh` using the engine from the `engine` job, checks it with
+`apksigner`, and runs the kit's release readiness check. A separate publish job
+with `contents: write` attaches `glint-<version>.apk` to a new GitHub release
+whose tag targets the built commit and whose notes name the commit, run,
+version, size and SHA-256. CI requires the `GLINT_KEYSTORE_*` repository secrets
+and fails if they are missing; local builds without them get a debug-signed
+release APK. A local APK build needs Android SDK platform 35, JDK 17, NDK r27c
+and Gradle 8.11.1:
 
 ```sh
 bash scripts/apk-build.sh --app glint --mode debug --rust-bin glint --api 29
