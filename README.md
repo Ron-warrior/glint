@@ -13,6 +13,8 @@ It keeps Meta's quantization-aware-trained INT4 weights, stores the text model i
 is the latest release (v0.3.6). All releases are on the
 [releases page](https://github.com/Ron-warrior/glint/releases).
 
+The newest APK is on the [GitHub release](https://github.com/Ron-warrior/glint/releases/latest) of the newest `main` commit, and the version goes up on every push.
+
 ## Status (v0.3.6)
 
 **In the tree**

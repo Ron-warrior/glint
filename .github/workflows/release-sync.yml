@@ -1,0 +1,25 @@
+name: Release sync guard
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag to check instead of the newest release (for testing)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  checks: read
+  statuses: read
+
+jobs:
+  guard:
+    uses: Ron-warrior/android-kit/.github/workflows/release-sync.yml@e5c0d4c756a217fb66c8b9f9588f3e185009df4a
+    with:
+      mode: app
+      repo: Ron-warrior/glint
+      release_tag: ${{ inputs.release_tag }}
+      kit_ref: e5c0d4c756a217fb66c8b9f9588f3e185009df4a
