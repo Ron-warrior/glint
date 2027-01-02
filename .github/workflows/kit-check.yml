@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   kit-check:
-    uses: Ron-warrior/android-kit/.github/workflows/kit-check.yml@v0.3.0
+    uses: Ron-warrior/android-kit/.github/workflows/kit-check.yml@v0.4.0
     with:
-      kit_ref: v0.3.0
+      kit_ref: v0.4.0
       adopter_repo: Ron-warrior/glint

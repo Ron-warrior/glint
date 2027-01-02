@@ -17,7 +17,7 @@ The newest APK is on the [GitHub release](https://github.com/Ron-warrior/glint/r
 
 ## Kits
 
-This app adopts the shared [android-kit](https://github.com/Ron-warrior/android-kit) and [ai-wire](https://github.com/Ron-warrior/ai-wire), both pinned at the `v0.3.0` tag. The `Kit check` workflow calls android-kit's reusable check at `v0.3.0`.
+This app adopts the shared [android-kit](https://github.com/Ron-warrior/android-kit) and [ai-wire](https://github.com/Ron-warrior/ai-wire), both pinned at the `v0.4.0` tag. The `Kit check` workflow calls android-kit's reusable check at `v0.4.0`.
 
 ## Status (v0.3.6)
 
