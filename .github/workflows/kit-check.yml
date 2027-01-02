@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   kit-check:
-    uses: Ron-warrior/ai-wire/.github/workflows/kit-check.yml@v0.1.0
+    uses: Ron-warrior/android-kit/.github/workflows/kit-check.yml@v0.1.0
     with:
-      kit_commit: 190eea5e7a5cc98ebd738ec4fe0a20cdc46a9e28
+      kit_commit: 511faeb67a4b0f30d563d162653c9062029d504f
       adopter_repo: Ron-warrior/glint
