@@ -17,9 +17,9 @@ permissions:
 
 jobs:
   guard:
-    uses: Ron-warrior/android-kit/.github/workflows/release-sync.yml@e5c0d4c756a217fb66c8b9f9588f3e185009df4a
+    uses: Ron-warrior/android-kit/.github/workflows/release-sync.yml@main
     with:
       mode: app
       repo: Ron-warrior/glint
       release_tag: ${{ inputs.release_tag }}
-      kit_ref: e5c0d4c756a217fb66c8b9f9588f3e185009df4a
+      kit_ref: main
