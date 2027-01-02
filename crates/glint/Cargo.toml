@@ -8,5 +8,5 @@ repository.workspace = true
 
 [dependencies]
 glint-core = { path = "../glint-core" }
-ai-wire = { git = "https://github.com/Ron-warrior/ai-wire", rev = "190eea5e7a5cc98ebd738ec4fe0a20cdc46a9e28" }
+ai-wire = { git = "https://github.com/Ron-warrior/ai-wire", tag = "v0.2.0" }
 serde_json = "1"

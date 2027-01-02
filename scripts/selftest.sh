@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test for glint's android-kit wrappers. Needs no Android tools. It
-# fetches the pinned android-kit when ANDROID_KIT_DIR is not set.
+# fetches the pinned android-kit tag when ANDROID_KIT_DIR is not set.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -14,7 +14,13 @@ KIT=$(bash "$ROOT/android-kit.sh" dir)
 [ -f "$KIT/bin/version.sh" ]
 if [ -z "${ANDROID_KIT_DIR:-}" ]; then
     REF=$(sed -n 's/^REF=//p' "$ROOT/android-kit.sh" | head -n 1)
-    [ "$(git -C "$KIT" rev-parse HEAD)" = "$REF" ]
+    RESOLVED=$(git -C "$KIT" ls-remote origin "refs/tags/$REF" "refs/tags/$REF^{}")
+    EXPECTED=$(printf '%s\n' "$RESOLVED" | awk '$2 ~ /\^\{\}$/ {print $1}' | head -n 1)
+    if [ -z "$EXPECTED" ]; then
+        EXPECTED=$(printf '%s\n' "$RESOLVED" | awk -v ref="refs/tags/$REF" '$2 == ref {print $1}' | head -n 1)
+    fi
+    [ -n "$EXPECTED" ]
+    [ "$(git -C "$KIT" rev-parse HEAD)" = "$EXPECTED" ]
 fi
 echo "android-kit pin ok"
 

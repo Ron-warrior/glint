@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build glint's Android APK using the shared android-kit at the pinned commit
+# Build glint's Android APK using the shared android-kit at the pinned tag
 # (see scripts/android-kit.sh).
 #
 #   scripts/apk-build.sh --app glint [--rust-bin glint | --engine PATH]

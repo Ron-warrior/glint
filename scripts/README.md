@@ -2,11 +2,10 @@
 
 Small glint wrappers around the shared
 [`Ron-warrior/android-kit`](https://github.com/Ron-warrior/android-kit) at the
-pinned commit `48a7ac966530d637fc9a499d340652f1859ab2d2` (MIT, see
-`LICENSE.android-kit`). No kit build, version or publish logic is copied here.
+`v0.2.0` tag (MIT, see `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
 
 CI APK jobs call android-kit's reusable workflow (`android-release.yml`) at
-the same pin on every push to `main`; it stamps a per-run version and the
+the same tag on every push to `main`; it stamps a per-run version and the
 separate publish job publishes the APK, with commit/sha256/size provenance, on
 a release tag targeting the built commit. Local builds use these wrappers; the
 reusable workflow runs the kit's `apk-build.sh`, signing-key decode and
@@ -14,7 +13,7 @@ readiness checks directly.
 
 | File | Purpose |
 | --- | --- |
-| `android-kit.sh` | Fetches (or reuses) android-kit at the pinned commit into `${ANDROID_KIT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/android-kit}/<pin>` and runs one of its scripts: `version.sh`, `apk-build.sh`, `apk-verify.sh`, `apk-publish.sh`, `release-readiness.sh` or `keystore-from-env.sh`. `ANDROID_KIT_DIR` overrides the checkout with a local clone. |
+| `android-kit.sh` | Fetches (or reuses) android-kit at the pinned tag into `${ANDROID_KIT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/android-kit}/<pin>` and runs one of its scripts: `version.sh`, `apk-build.sh`, `apk-verify.sh`, `apk-publish.sh`, `release-readiness.sh` or `keystore-from-env.sh`. `ANDROID_KIT_DIR` overrides the checkout with a local clone. |
 | `apk-build.sh` | Calls android-kit `bin/apk-build.sh` with glint defaults (`--api 29`, engine installed as `libglint.so`) and glint-only steps around it: requires an engine (`--rust-bin glint`, `--engine PATH` or an existing `libglint.so`), and stages the Qualcomm QNN HTP libraries from `QNN_SDK_ROOT` with `stage-qnn.sh` through android-kit's `--prebuilt-jni`; without `QNN_SDK_ROOT` it removes previously staged `libQnn*.so` and `libc++_shared.so` from `jniLibs`. |
 | `stage-qnn.sh` | Copies the QNN HTP runtime for Hexagon v73 from a Qualcomm AI Engine Direct (QAIRT) SDK into `jniLibs/arm64-v8a`: required are `lib/aarch64-android/{libQnnHtp.so,libQnnHtpPrepare.so,libQnnHtpV73Stub.so}` and `lib/hexagon-v73/unsigned/libQnnHtpV73Skel.so`; the script fails with a clear error if any is missing. `libQnnSystem.so` and `libQnnHtpNetRunExtensions.so` are copied when present, and `libc++_shared.so` is copied from the NDK when it can be found (`ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, `NDK_HOME` or `GLINT_LIBCXX_SHARED`). Accepts the SDK root or a parent folder with one version folder. The SDK is not redistributed here. |
 | `selftest.sh` | Tests the wrappers and version parsing; needs no Android tools. It fetches the pinned kit (or uses `ANDROID_KIT_DIR`) and uses a fake kit for wrapper option tests. |
