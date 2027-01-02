@@ -15,6 +15,10 @@ is the latest release (v0.3.6). All releases are on the
 
 The newest APK is on the [GitHub release](https://github.com/Ron-warrior/glint/releases/latest) of the newest `main` commit, and the version goes up on every push.
 
+## Kits
+
+This app adopts the shared [android-kit](https://github.com/Ron-warrior/android-kit) and [ai-wire](https://github.com/Ron-warrior/ai-wire), both pinned at the `v0.3.0` tag. The `Kit check` workflow calls android-kit's reusable check at `v0.3.0`.
+
 ## Status (v0.3.6)
 
 **In the tree**
@@ -36,7 +40,7 @@ The newest APK is on the [GitHub release](https://github.com/Ron-warrior/glint/r
   thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
   foreground engine service. Releases up to v0.3.6 are published APKs.
 - Build scripts: `scripts/android-kit.sh` fetches the shared
-  [`android-kit`](https://github.com/Ron-warrior/android-kit) at the `v0.2.0` tag
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) at the `v0.3.0` tag
   (MIT licence); `scripts/apk-build.sh`
   wraps the kit's build script and keeps only glint's QNN staging and API 29
   defaults. Version, publish and signing-key decoding come from the kit. Local
@@ -213,7 +217,7 @@ Both model repositories are public and not gated at the time of writing.
    handling and token authentication have unit tests (`cargo test --release -p glint`).
    The shared wire layer (messages, stops, stop filter, finish reason, usage, SSE
    decoder) comes from [`ai-wire`](https://github.com/Ron-warrior/ai-wire) at the
-   `v0.2.0` tag, which rusk uses too.
+   `v0.3.0` tag, which rusk uses too.
 
 Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
 `glint serve`; `--token` overrides it), `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
@@ -264,7 +268,7 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
   tested). The workspace builds on Linux x86_64 and arm64. The tuned NEON kernels
   target arm64; on x86_64 the workspace builds and tests with the portable fallback.
 - Rust dependencies: `serde_json`, `fancy-regex`, `libc` and `ai-wire` (git tag
-`v0.2.0`; see `crates/glint/Cargo.toml` and `Cargo.lock`).
+`v0.3.0`; see `crates/glint/Cargo.toml` and `Cargo.lock`).
 
 ```sh
 cargo test --release -p glint-core -p glint
@@ -307,7 +311,7 @@ r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and
 generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
 `./gradlew` when it exists and `gradle` otherwise). The shared
 [`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at the
-`v0.2.0` tag (MIT licence) through
+`v0.3.0` tag (MIT licence) through
 `scripts/android-kit.sh`; its build script does the engine and APK steps, and
 `scripts/apk-build.sh` adds glint's API 29 default and QNN staging. Local builds
 use those wrappers; CI calls android-kit's reusable `android-release.yml`

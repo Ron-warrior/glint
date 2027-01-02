@@ -2,7 +2,7 @@
 
 Small glint wrappers around the shared
 [`Ron-warrior/android-kit`](https://github.com/Ron-warrior/android-kit) at the
-`v0.2.0` tag (MIT, see `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
+`v0.3.0` tag (MIT, see `LICENSE.android-kit`). No kit build, version or publish logic is copied here.
 
 CI APK jobs call android-kit's reusable workflow (`android-release.yml`) at
 the same tag on every push to `main`; it stamps a per-run version and the
