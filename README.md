@@ -36,13 +36,13 @@ The newest APK is on the [GitHub release](https://github.com/Ron-warrior/glint/r
   thinking levels, Home panels (speed test, RAM plan, phone setup, privacy),
   foreground engine service. Releases up to v0.3.6 are published APKs.
 - Build scripts: `scripts/android-kit.sh` fetches the shared
-  [`android-kit`](https://github.com/Ron-warrior/android-kit) at the pinned commit
-  `21bb9b7bbc22fde984e85f4a86c54d960ffb32e2` (MIT licence); `scripts/apk-build.sh`
+  [`android-kit`](https://github.com/Ron-warrior/android-kit) at the `v0.2.0` tag
+  (MIT licence); `scripts/apk-build.sh`
   wraps the kit's build script and keeps only glint's QNN staging and API 29
   defaults. Version, publish and signing-key decoding come from the kit. Local
   APK builds call the same kit scripts and take the version from
   `android/app/build.gradle.kts`; CI calls android-kit's reusable
-  `android-release.yml` workflow at the same pinned commit, which runs the kit's
+  `android-release.yml` workflow at the same tag, which runs the kit's
   build script, decodes the signing key and verifies the APK and release
   readiness. Local and CI builds use the same signing environment variables.
 - CI (`.github/workflows/build.yml`): one job builds and tests on Ubuntu arm64 and
@@ -212,8 +212,8 @@ Both model repositories are public and not gated at the time of writing.
    is `length` at the token limit and `stop` otherwise. The request parser, stop
    handling and token authentication have unit tests (`cargo test --release -p glint`).
    The shared wire layer (messages, stops, stop filter, finish reason, usage, SSE
-   decoder) comes from [`ai-wire`](https://github.com/Ron-warrior/ai-wire), which
-   rusk uses too.
+   decoder) comes from [`ai-wire`](https://github.com/Ron-warrior/ai-wire) at the
+   `v0.2.0` tag, which rusk uses too.
 
 Environment overrides used by the code: `GLINT_TOKEN` (bearer token for
 `glint serve`; `--token` overrides it), `GLINT_NO_I8MM=1`, `GLINT_NO_DIRECT=1`,
@@ -237,7 +237,7 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
 - `crates/glint/src/` — `main.rs` (CLI) and `server.rs` (local HTTP server).
 - `android/` — Kotlin/Compose app: setup, chat, Home and Phone setup screens, engine
   foreground service, model downloader, HTTP client, chat store.
-- `scripts/` — `android-kit.sh` (pinned fetch wrapper for android-kit),
+- `scripts/` — `android-kit.sh` (tag-pinned fetch wrapper for android-kit),
   `apk-build.sh` (glint wrapper around the kit's build script), `stage-qnn.sh` to
   bundle the proprietary Qualcomm QNN HTP libraries when `QNN_SDK_ROOT` is set,
   and `selftest.sh`.
@@ -263,8 +263,8 @@ before the default search list), `GLINT_NO_NPU=1` and `GLINT_NPU_DEBUG=1`.
 - Rust stable (edition 2021; CI uses `dtolnay/rust-toolchain@stable`; no fixed MSRV is
   tested). The workspace builds on Linux x86_64 and arm64. The tuned NEON kernels
   target arm64; on x86_64 the workspace builds and tests with the portable fallback.
-- Rust dependencies: `serde_json`, `fancy-regex`, `libc` and `ai-wire` (git,
-pinned revision; see `crates/glint/Cargo.toml` and `Cargo.lock`).
+- Rust dependencies: `serde_json`, `fancy-regex`, `libc` and `ai-wire` (git tag
+`v0.2.0`; see `crates/glint/Cargo.toml` and `Cargo.lock`).
 
 ```sh
 cargo test --release -p glint-core -p glint
@@ -306,12 +306,12 @@ r27c, Rust targets `aarch64-linux-android` and `aarch64-unknown-linux-musl`, and
 8.11.1. **The repository has no Gradle wrapper**: install Gradle 8.11.1 yourself, or
 generate and commit one with `gradle wrapper --gradle-version 8.11.1` (the scripts use
 `./gradlew` when it exists and `gradle` otherwise). The shared
-[`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at pinned
-commit `21bb9b7bbc22fde984e85f4a86c54d960ffb32e2` (MIT licence) through
+[`android-kit`](https://github.com/Ron-warrior/android-kit) is fetched at the
+`v0.2.0` tag (MIT licence) through
 `scripts/android-kit.sh`; its build script does the engine and APK steps, and
 `scripts/apk-build.sh` adds glint's API 29 default and QNN staging. Local builds
 use those wrappers; CI calls android-kit's reusable `android-release.yml`
-workflow at the same pin (with Gradle 8.11.1), which runs the kit's build
+workflow at the same tag (with Gradle 8.11.1), which runs the kit's build
 script with glint's API 29 default and engine name.
 
 ```sh
@@ -394,7 +394,7 @@ android-kit's `keystore-from-env.sh` (through `scripts/android-kit.sh`) and expo
 `GLINT_KEYSTORE_FILE`, `GLINT_KEYSTORE_PASSWORD`, `GLINT_KEY_ALIAS` and
 `GLINT_KEY_PASSWORD` to the kit's `apk-build.sh` (and Gradle). The workflow builds
 the release APK and verifies its signature and expected signer certificate with
-`apksigner verify --print-certs` / `apk-verify.sh` before uploading it. Both
+`apktiv` verify` / `apk-verify.sh` before uploading it. Both
 `build.yml` and `release.yml` set `signing: required`, so a run fails if the
 signing secrets are missing. The decoded keystore is removed at the end of the
 job.
